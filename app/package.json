@@ -107,6 +107,7 @@
   },
   "desktopName": "OpenInternetGateway.desktop",
   "overrides": {
-    "@electron/get": "5.0.0"
+    "@electron/get": "5.0.0",
+    "cross-spawn": "7.1.0"
   }
 }
