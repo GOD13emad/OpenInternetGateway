@@ -467,8 +467,10 @@ def main(args):
         vpn_public = curl_probe_quorum(
             curl, target, diagnostic=on_status,
             expected_index=index, process=proc)
+        # Persist positive AND negative WFP-on evidence; a successful
+        # run must independently prove the same bounded route quorum.
+        report["wfpOnCurlDiagnostic"] = on_status
         if vpn_public is None:
-            report["wfpOnCurlDiagnostic"] = on_status
             report["explicitTunSourceCurlAllowedIfFailed"] = (
                 curl_probe(curl, target, 12, source=tunnel_ipv4) is not None)
             # Diagnostic A/B, on a disposable GitHub VM ONLY:

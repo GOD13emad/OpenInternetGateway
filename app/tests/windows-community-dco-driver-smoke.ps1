@@ -249,7 +249,17 @@ try {
    Remove-Item Env:\OIG_HOSTED_DCO_DATA_QA -ErrorAction SilentlyContinue
   }
   $e=Get-Content -LiteralPath $fallbackReceipt -Raw | ConvertFrom-Json
+  $wfpQuorumOk=$true
+  foreach($sample in @($e.vpnWithoutWfpCurlDiagnostic,$e.wfpOnCurlDiagnostic)){
+   if($null -eq $sample -or -not $sample.twoConsecutiveSuccesses -or
+      -not $sample.routeStable -or -not $sample.ownedProcessAlive -or
+      $sample.attempts.Count -lt 2 -or $sample.attempts.Count -gt 6 -or
+      $sample.maxConsecutiveSuccesses -lt 2 -or $sample.successCount -lt 2){
+    $wfpQuorumOk=$false
+   }
+  }
   if($e.schema -cne 'oig-hosted-windows-community-dco-packet-wfp-fallback-v1' -or
+     -not $wfpQuorumOk -or
      -not $e.pass -or -not $e.pinnedPeerVerified -or
      -not $e.dcoRoutePairActive -or -not $e.wfpRuleFilterVerified -or
      -not $e.packetLayerFilterVerified -or -not $e.ownedPacketWfpFilterRemoved -or

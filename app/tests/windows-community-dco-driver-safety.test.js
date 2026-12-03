@@ -151,6 +151,16 @@ test('disposable DCO native WFP packet filter retains narrow scope and never cla
   assert.match(workflow, /windows-community-dco-fallback-quorum-smoke\.py/);
   assert.match(p, /diagnostic\["successCount"\] = successes/);
 
+  const onProbe = p.indexOf('vpn_public = curl_probe_quorum(');
+  const onEvidence = p.indexOf('        report["wfpOnCurlDiagnostic"] = on_status');
+  const onFailure = p.indexOf('        if vpn_public is None:');
+  assert.ok(onProbe > 0 && onEvidence > onProbe && onEvidence < onFailure,
+    'positive WFP-on proof must be persisted before the failure-only branch');
+  assert.match(script, /\$wfpQuorumOk/);
+  assert.match(script, /\$sample\.twoConsecutiveSuccesses/);
+  assert.match(script, /\$sample\.routeStable/);
+  assert.match(script, /\$sample\.ownedProcessAlive/);
+
   assert.match(p, /vpnHttpsAllowedWithRuleTemporarilyRemoved/);
   assert.match(p, /VPN_HTTPS_FAILED_WITH_NO_ADDITIONAL_WFP_RULE/);
   assert.match(p, /singleOwnedOpenvpnProcessStarted/);
