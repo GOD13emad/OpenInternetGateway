@@ -28,6 +28,11 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend' / 'linux'))
 from ipv6_route_guard import verify_ipv6_route_inventory
+import nft_killswitch_plan as nft_plan
+
+# Intentionally a disposable QA table, NEVER the product boot table.
+QA_NFT_TABLE = "oig_qa_killswitch"
+assert nft_plan.TABLE == QA_NFT_TABLE
 
 SOURCE = 'https://www.vpnbook.com/freevpn/openvpn'
 PROFILE_URL = 'https://www.vpnbook.com/api/openvpn?hostname=uk205.vpnbook.com&protocol=tcp443'
@@ -466,6 +471,39 @@ class OwnedManagementStates:
 
 
 def offline_leak_guard_regression():
+    # No nft on an owner machine, no accidental control from offline QA.
+    fake = Trial(Path('/nonexistent/qa-only'), {})
+    try:
+        fake._nft_scope()
+    except RuntimeError as error:
+        assert str(error).startswith('REFUSED: nft test only')
+    else:
+        raise RuntimeError('Isolated NFT scope accepted a non-created namespace')
+    assert nft_plan.TABLE == QA_NFT_TABLE != nft_plan.BOOT_TABLE
+    # Even if kernel relock is UNKNOWN, a test-owned child must be stopped.
+    class SyntheticProcess:
+        returncode = None
+        def __init__(self):self.stopped = False
+        def poll(self):return None if not self.stopped else -15
+        def send_signal(self, sig):
+            assert sig == signal.SIGTERM
+            self.stopped = True
+            self.returncode = -15
+        def wait(self, timeout=9):return self.returncode
+    child=SyntheticProcess()
+    fake.proc=child
+    def unknown_relock():raise RuntimeError('simulated-unknown-relock')
+    fake.relock_guard=unknown_relock
+    try:fake.stop_vpn()
+    except RuntimeError as err:
+        assert str(err)=='simulated-unknown-relock'
+    else:raise RuntimeError('Unknown relock was silently accepted')
+    assert child.stopped and fake.proc is None
+    plan = nft_plan.render_lockdown('tun1','oigcn12345','1.1.1.1',443,'tcp',table=QA_NFT_TABLE)
+    assert 'policy drop' in plan and 'oifname "tun1" accept' not in plan
+    assert 'oifname "tun1" accept' in nft_plan.render_transition(
+        'tun1','oigcn12345','1.1.1.1',443,'tcp',
+        tunnel_allowed=True,table=QA_NFT_TABLE)
     assert exit_event_matches('>STATE:1796273342,EXITING,SIGTERM,,,,,')
     for event in ('', 'EXITING', '>STATE:0,EXITING,SIGTERM,,,,,',
                   '>STATE:1796273342,CONNECTED,SUCCESS,,,,,',
@@ -569,8 +607,156 @@ class Trial:
         self.forward_before = ''
         self.firewall_undo = []
         self.management = None
+        self.nft_state = "NEW"
+        self.nft_touched = False
     def ns_run(self, *args, timeout=12):
         return sh(['ip','netns','exec',self.ns,*args], timeout=timeout)
+    def _nft_scope(self):
+        # This is not a generally accessible root service or an owner test.
+        if (os.geteuid() != 0 or not self.ns_created
+                or os.getenv('GITHUB_ACTIONS') != 'true'
+                or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted'
+                or os.getenv('GITHUB_REPOSITORY') != 'GOD13emad/OpenInternetGateway'
+                or os.getenv('GITHUB_EVENT_NAME') != 'pull_request'
+                or re.fullmatch(r'[0-9]+', os.getenv('GITHUB_RUN_ID', '')) is None):
+            raise RuntimeError('REFUSED: nft test only inside hosted disposable namespace')
+        target = (Path('/run/netns') / self.ns).stat()
+        host = Path('/proc/self/ns/net').stat()
+        if (target.st_ino == host.st_ino or target.st_dev != host.st_dev
+                or self.ns_run('readlink', '/proc/self/ns/net') !=
+                'net:[' + str(target.st_ino) + ']'):
+            raise RuntimeError('Isolated NFT kernel namespace unavailable')
+
+    def _nft_rules(self):
+        self._nft_scope()
+        raw = self.ns_run('nft','-j','list','chain','inet',QA_NFT_TABLE,'output')
+        if len(raw) > 65536:
+            raise RuntimeError('Unbounded isolated NFT state')
+        document = json.loads(raw)
+        chains = [row['chain'] for row in document.get('nftables', [])
+                  if isinstance(row, dict) and 'chain' in row]
+        rules = [row['rule'] for row in document.get('nftables', [])
+                 if isinstance(row, dict) and 'rule' in row]
+        if (len(chains)!=1 or chains[0].get('policy')!='drop'
+                or chains[0].get('hook')!='output'
+                or len(rules) not in (4,5)):
+            raise RuntimeError('Isolated NFT output shape not locked')
+        return rules
+
+    def _guard_confirm(self, tunnel_allowed):
+        rules = self._nft_rules()
+        present = any(rule.get('expr') == [
+            {'match':{'op':'==','left':{'meta':{'key':'oifname'}},
+                      'right':'tun1'}},
+            {'accept':None}] for rule in rules)
+        if present is not tunnel_allowed or len(rules) != (5 if tunnel_allowed else 4):
+            raise RuntimeError('Isolated NFT tunnel rule not in expected state')
+        fw = json.loads(self.ns_run('nft','-j','list','chain','inet',QA_NFT_TABLE,'forward'))
+        chains = [row['chain'] for row in fw.get('nftables', [])
+                  if isinstance(row,dict) and 'chain' in row]
+        if len(chains)!=1 or chains[0].get('policy')!='drop':
+            raise RuntimeError('Isolated NFT forward policy not DROP')
+
+    def _guard_batch(self, stage):
+        self._nft_scope()
+        if stage == 'LOCKED':
+            if self.nft_state != 'NEW':
+                raise RuntimeError('Cannot install isolated guard twice')
+            existing = json.loads(self.ns_run('nft','-j','list','tables'))
+            if any(row.get('table',{}).get('name') == QA_NFT_TABLE
+                   for row in existing.get('nftables',[]) if isinstance(row,dict)):
+                raise RuntimeError('Isolated NFT table collision')
+            script = nft_plan.render_lockdown('tun1',self.guest_link,
+                         self.provider_peer_ipv4,443,'tcp',table=QA_NFT_TABLE)
+        elif stage in ('TUNNEL','RELOCKED'):
+            if self.nft_state != ('LOCKED' if stage == 'TUNNEL' else 'TUNNEL'):
+                raise RuntimeError('Isolated NFT transition has invalid state')
+            script = nft_plan.render_transition('tun1',self.guest_link,
+                         self.provider_peer_ipv4,443,'tcp',
+                         tunnel_allowed=stage=='TUNNEL',table=QA_NFT_TABLE)
+        else:
+            raise RuntimeError('Unrecognized isolated NFT transition')
+        file=self.scratch/('guard-'+stage+'.nft')
+        fd=os.open(file,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w',encoding='ascii') as f:
+            f.write(script);f.flush();os.fsync(f.fileno())
+        self.nft_state='UNKNOWN'
+        self.nft_touched=True
+        self.ns_run('nft','-c','-f',str(file))
+        self.ns_run('nft','-f',str(file))
+        self._guard_confirm(stage == 'TUNNEL')
+        self.nft_state=stage
+        return True
+
+    def _guard_drop_count(self):
+        rules=self._nft_rules()
+        drops=[r['expr'][0]['counter']['packets'] for r in rules
+               if isinstance(r.get('expr'),list) and len(r['expr'])==2
+               and isinstance(r['expr'][0],dict)
+               and 'counter' in r['expr'][0]
+               and r['expr'][1]=={'drop':None}]
+        if len(drops)!=1 or type(drops[0]) is not int:
+            raise RuntimeError('No single isolated NFT drop counter')
+        return drops[0]
+
+    def _guard_probe_physical_dns(self):
+        # Bind to ephemeral veth INSIDE the trial netns; never test on owner NIC.
+        self._nft_scope()
+        before=self._guard_drop_count()
+        source=('import socket\n'
+                's=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n'
+                's.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,'
+                +repr(self.guest_link.encode()+b'\0')+')\n'
+                'for _ in range(4):\n'
+                ' try:s.sendto(b"x",("9.9.9.9",53))\n'
+                ' except OSError:pass\n'
+                's.close()\n')
+        self.ns_run('python3','-B','-c',source)
+        if self._guard_drop_count()-before < 4:
+            raise RuntimeError('Physical DNS kernel drop counter did not advance')
+        return True
+
+    def install_guard(self):
+        self.receipt['isolated_guard_initial_lockdown_verified'] = self._guard_batch('LOCKED')
+        self.receipt['isolated_guard_locked_physical_dns_dropped'] = (
+            self._guard_probe_physical_dns())
+
+    def permit_verified_tunnel(self):
+        if (self.management is None or
+                not self.management.confirm_unchanged() or
+                owned_tun_snapshot(self.proc,self.ns,self.vpn_executable)!=self.vpn_identity
+                or not self.receipt.get('configured_dns_route_tunnel_owned')
+                or not self.receipt.get('ipv6_no_foreign_routes_all_tables')):
+            raise RuntimeError('Independent live provider attestation unavailable')
+        self.receipt['isolated_guard_attested_tun_allow_verified'] = (
+            self._guard_batch('TUNNEL'))
+        self.receipt['isolated_guard_active_physical_dns_dropped'] = (
+            self._guard_probe_physical_dns())
+
+    def relock_guard(self):
+        if self.nft_state == 'TUNNEL':
+            self.receipt['isolated_guard_relocked_before_vpn_stop'] = (
+                self._guard_batch('RELOCKED'))
+            self.receipt['isolated_guard_relocked_physical_dns_dropped'] = (
+                self._guard_probe_physical_dns())
+        elif self.nft_state == 'LOCKED':
+            self._guard_confirm(False)
+        elif self.nft_touched:
+            raise RuntimeError('Isolated NFT kernel state unknown')
+
+    def delete_guard(self):
+        if not self.nft_touched or not self.ns_created:
+            return
+        self._nft_scope()
+        result=subprocess.run(['ip','netns','exec',self.ns,'nft','delete','table',
+                               'inet',QA_NFT_TABLE],capture_output=True,timeout=8)
+        remaining=subprocess.run(['ip','netns','exec',self.ns,'nft','list','table',
+                                  'inet',QA_NFT_TABLE],capture_output=True,timeout=8)
+        if result.returncode or remaining.returncode == 0:
+            raise RuntimeError('Isolated NFT table could not be removed')
+        self.receipt['isolated_guard_removed'] = True
+        self.nft_state = 'REMOVED'
+
     def create(self):
         if sh(['ip','route','show',PREFIX],check=False):
             raise RuntimeError('Existing host route conflicts with isolated trial prefix')
@@ -713,6 +899,7 @@ class Trial:
         self.receipt['namespace_resolver_effective'] = True
         self.receipt['configured_dns_route_tunnel_owned'] = verify_dns_route_owned(
             self.ns_run('ip','-4','route','get','1.1.1.1'))
+        self.permit_verified_tunnel()
         exit_trace = public_trace(self.ns, 'tun1')
         self.receipt['vpn_egress'] = exit_trace
         if exit_trace['loc'] == 'IR':
@@ -772,10 +959,18 @@ class Trial:
             raise RuntimeError('Management session continuity not observed')
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
+        # Fail-closed before stopping the one owned VPN process. Never unlock.
+        relock_error = None
+        try:
+            self.relock_guard()
+        except Exception as exc:
+            relock_error = exc
         if self.proc is None:
             if self.management is not None:
                 self.management.close()
                 self.management = None
+            if relock_error is not None:
+                raise relock_error
             return
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
@@ -797,6 +992,8 @@ class Trial:
                 manager.close()
         self.receipt['openvpn_exit_code'] = self.proc.returncode
         self.proc = None
+        if relock_error is not None:
+            raise relock_error
         if shutdown_error is not None:
             raise shutdown_error
     def cleanup(self):
@@ -809,6 +1006,8 @@ class Trial:
                 self.receipt['route_restored_in_namespace'] = not self.route_is_tunnel()
             except Exception:
                 self.receipt['route_restored_in_namespace'] = False
+        try:self.delete_guard()
+        except Exception as e:errors.append('nft cleanup: '+type(e).__name__)
         for undo in reversed(self.firewall_undo):
             try:sh(undo)
             except Exception as e:errors.append('firewall undo: '+type(e).__name__)
@@ -875,7 +1074,15 @@ def main():
            'management_exit_and_eof_verified':False,
            'continuous_session_attestation':False,
            'production_session_attestation':False,
-           'production_unlock_authorized':False}
+           'production_unlock_authorized':False,
+           'isolated_guard_initial_lockdown_verified':False,
+           'isolated_guard_locked_physical_dns_dropped':False,
+           'isolated_guard_attested_tun_allow_verified':False,
+           'isolated_guard_active_physical_dns_dropped':False,
+           'isolated_guard_relocked_before_vpn_stop':False,
+           'isolated_guard_relocked_physical_dns_dropped':False,
+           'isolated_guard_removed':False,
+           'physical_owner_kill_switch_verified':False}
     baseline = get_host_snapshot()
     with tempfile.TemporaryDirectory(prefix='oig-hosted-provider-',dir=temp) as path:
         scratch = Path(path)
@@ -891,6 +1098,7 @@ def main():
         try:
             trial.create()
             rec['direct_ip_before_tunnel'] = public_trace(trial.ns)
+            trial.install_guard()
             trial.start_vpn(cfg,auth)
             rec['server_identity_verified'] = True
             rec['public_user_authenticated'] = True
@@ -925,6 +1133,13 @@ def main():
                        rec.get('management_initial_connected_verified') and
                        rec.get('management_same_session_after_transfer') and
                        rec.get('management_exit_and_eof_verified') and
+                       rec.get('isolated_guard_initial_lockdown_verified') and
+                       rec.get('isolated_guard_locked_physical_dns_dropped') and
+                       rec.get('isolated_guard_attested_tun_allow_verified') and
+                       rec.get('isolated_guard_active_physical_dns_dropped') and
+                       rec.get('isolated_guard_relocked_before_vpn_stop') and
+                       rec.get('isolated_guard_relocked_physical_dns_dropped') and
+                       rec.get('isolated_guard_removed') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and

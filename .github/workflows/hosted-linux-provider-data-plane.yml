@@ -62,14 +62,15 @@ jobs:
           set -euo pipefail
           bash app/tools/prepareHostedUbuntuApt.sh
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openvpn iproute2 iptables dnsutils curl
+          sudo apt-get install -y -qq openvpn iproute2 iptables nftables dnsutils curl
           test -c /dev/net/tun
           test -w /dev/net/tun
+          command -v nft >/dev/null
       - name: Create isolated network namespace, test provider TUN and rollback
         shell: bash
         run: |
           set -euo pipefail
-          sudo env             GITHUB_ACTIONS="$GITHUB_ACTIONS"             GITHUB_REPOSITORY="$GITHUB_REPOSITORY"             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT"             RUNNER_TEMP="$RUNNER_TEMP"             python3 -B app/tests/hosted-linux-provider-data-plane.py --run-hosted-tunnel
+          sudo env             GITHUB_ACTIONS="$GITHUB_ACTIONS"             GITHUB_REPOSITORY="$GITHUB_REPOSITORY"             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT"             RUNNER_TEMP="$RUNNER_TEMP"             GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME"             GITHUB_RUN_ID="$GITHUB_RUN_ID"             python3 -B app/tests/hosted-linux-provider-data-plane.py --run-hosted-tunnel
       - name: Upload bounded hosted-only test receipt
         uses: actions/upload-artifact@v7
         if: always()
