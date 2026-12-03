@@ -102,3 +102,21 @@ test('hosted Windows first-connect scope gate explicitly allows both free-login 
   assert.ok(allowed.includes("'app/tests/hosted-linux-provider-data-plane.py'"));
   assert.match(workflow, /UNEXPECTED_PRODUCT_SCOPE/);
 });
+
+
+test('Linux hosted provider uses only isolated nft relock on injected TUN identity loss', () => {
+  const script=fs.readFileSync(path.join(__dirname,
+    'hosted-linux-provider-data-plane.py'),'utf8');
+  assert.match(script,/def sample_owned_provider_or_relock\(self, expected_identity\)/);
+  assert.match(script,/self\._nft_scope\(\)/);
+  assert.match(script,/relock_on_failed_sample\(observe, self\.relock_guard\)/);
+  assert.match(script,/wrong_identity = self\.vpn_identity\[:-1\]/);
+  assert.match(script,/isolated_guard_synthetic_identity_loss_relocked/);
+  assert.match(script,/isolated_guard_synthetic_loss_dns_dropped/);
+  assert.match(script,/'continuous_session_attestation':False/);
+  assert.match(script,/'production_unlock_authorized':False/);
+  const workflow=fs.readFileSync(path.join(__dirname,
+    '../../.github/workflows/hosted-linux-provider-data-plane.yml'),'utf8');
+  assert.match(workflow,/--offline-leak-guard-regression/);
+  assert.match(workflow,/--run-hosted-tunnel/);
+});

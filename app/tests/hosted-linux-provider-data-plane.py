@@ -470,6 +470,22 @@ class OwnedManagementStates:
         self.sock.close()
 
 
+def relock_on_failed_sample(sample, relock):
+    """One bounded QA observation, not an always-on monitor or unlock.
+
+    A bad result/exception must invoke the one owned namespace relock.
+    If relock itself fails, do NOT convert it into a successful recovery.
+    Neither callback is ever exposed by the product or broker IPC.
+    """
+    try:
+        if sample() is not True:
+            raise RuntimeError('Untrusted or incomplete session sample')
+    except Exception:
+        relock()
+        return False
+    return True
+
+
 def offline_leak_guard_regression():
     # No nft on an owner machine, no accidental control from offline QA.
     fake = Trial(Path('/nonexistent/qa-only'), {})
@@ -480,6 +496,73 @@ def offline_leak_guard_regression():
     else:
         raise RuntimeError('Isolated NFT scope accepted a non-created namespace')
     assert nft_plan.TABLE == QA_NFT_TABLE != nft_plan.BOOT_TABLE
+    # A sampled loss must relock; an uncertain relock cannot become PASS.
+    observed = []
+    assert relock_on_failed_sample(lambda: True,
+                                   lambda: observed.append('unexpected')) is True
+    assert not observed
+    assert relock_on_failed_sample(lambda: False,
+                                   lambda: observed.append('reject')) is False
+    def sample_lost():
+        raise RuntimeError('synthetic-root-provider-loss')
+    assert relock_on_failed_sample(sample_lost,
+                                   lambda: observed.append('error')) is False
+    assert observed == ['reject', 'error']
+    def relock_uncertain():
+        raise RuntimeError('unknown-guard-transaction')
+    try:
+        relock_on_failed_sample(sample_lost, relock_uncertain)
+    except RuntimeError as err:
+        assert str(err) == 'unknown-guard-transaction'
+    else:
+        raise RuntimeError('Uncertain isolated relock was wrongly accepted')
+    # Exercise the actual scoped observer's branching with synthetic read
+    # responses only. No /proc inspection, kernel nft calls or owner egress.
+    probe = Trial(Path('/nonexistent/qa-only'), {})
+    probe.nft_state = 'TUNNEL'
+    probe._nft_scope = lambda: None
+    probe._guard_confirm = lambda state: None if state is True else (
+        (_ for _ in ()).throw(RuntimeError('Expected narrow QA tunnel')))
+    probe.management = type('SyntheticManager', (), {
+        'confirm_unchanged': lambda self: True})()
+    probe.proc, probe.vpn_executable = object(), '/fake/qa-only'
+    probe.route_is_tunnel = lambda: True
+    probe.ns_run = lambda *args: (
+        'local ::1 dev lo table local\nfe80::/64 dev guest0 proto kernel\n'
+        'ff00::/8 dev guest0\nunreachable default dev lo\n'
+        if '-6' in args else '1.1.1.1 dev tun1 src 10.8.0.2 uid 1000')
+    events = []
+    def note_relock():
+        events.append('isolated-relock')
+        probe.nft_state = 'RELOCKED'
+    probe.relock_guard = note_relock
+    original_snapshot = globals()['owned_tun_snapshot']
+    globals()['owned_tun_snapshot'] = lambda *args: (9, 'synthetic-tun')
+    try:
+        assert probe.sample_owned_provider_or_relock(
+            (9, 'synthetic-tun')) is True
+        assert events == [] and probe.nft_state == 'TUNNEL'
+        assert probe.sample_owned_provider_or_relock(
+            (9, 'synthetic-replaced-tun')) is False
+        assert events == ['isolated-relock'] and probe.nft_state == 'RELOCKED'
+        probe.nft_state = 'TUNNEL'
+        def lost_management():
+            raise RuntimeError('qa-observation-stream-closed')
+        probe.management = type('DroppedManager', (), {
+            'confirm_unchanged': lambda self: lost_management()})()
+        assert probe.sample_owned_provider_or_relock(
+            (9, 'synthetic-tun')) is False
+        assert events == ['isolated-relock', 'isolated-relock']
+        probe.nft_state = 'TUNNEL'
+        probe.relock_guard = relock_uncertain
+        try:
+            probe.sample_owned_provider_or_relock((9, 'synthetic-tun'))
+        except RuntimeError as err:
+            assert str(err) == 'unknown-guard-transaction'
+        else:
+            raise RuntimeError('Unknown sampled loss relock accepted')
+    finally:
+        globals()['owned_tun_snapshot'] = original_snapshot
     # Even if kernel relock is UNKNOWN, a test-owned child must be stopped.
     class SyntheticProcess:
         returncode = None
@@ -733,6 +816,37 @@ class Trial:
         self.receipt['isolated_guard_active_physical_dns_dropped'] = (
             self._guard_probe_physical_dns())
 
+    def sample_owned_provider_or_relock(self, expected_identity):
+        """Read-only bounded sample; fail closed in the *private* QA kernel.
+
+        It is not a production daemon, ongoing watch loop or proof of
+        device-wide VPN loss coverage. The intentionally wrong comparison
+        fixture in benchmark() tests real kernel relock while TUN is live.
+        """
+        self._nft_scope()
+        if self.nft_state != 'TUNNEL':
+            raise RuntimeError('No currently permitted QA tunnel to monitor')
+
+        def observe():
+            self._guard_confirm(True)
+            if (self.management is None or
+                    self.management.confirm_unchanged() is not True):
+                raise RuntimeError('Owned provider management session lost')
+            if owned_tun_snapshot(
+                    self.proc, self.ns, self.vpn_executable) != expected_identity:
+                raise RuntimeError('Owned provider TUN identity changed')
+            if not self.route_is_tunnel():
+                raise RuntimeError('Owned provider route lost')
+            if not verify_dns_route_owned(
+                    self.ns_run('ip','-4','route','get','1.1.1.1')):
+                raise RuntimeError('Owned provider DNS route lost')
+            if verify_ipv6_route_inventory(
+                    self.ns_run('ip','-6','route','show','table','all')) is not True:
+                raise RuntimeError('Owned provider IPv6 inventory untrusted')
+            return True
+
+        return relock_on_failed_sample(observe, self.relock_guard)
+
     def relock_guard(self):
         if self.nft_state == 'TUNNEL':
             self.receipt['isolated_guard_relocked_before_vpn_stop'] = (
@@ -957,6 +1071,23 @@ class Trial:
             self.management is not None and self.management.confirm_unchanged())
         if not self.receipt['management_same_session_after_transfer']:
             raise RuntimeError('Management session continuity not observed')
+        self.receipt['isolated_guard_live_owned_session_sample_verified'] = (
+            self.sample_owned_provider_or_relock(self.vpn_identity))
+        if not self.receipt['isolated_guard_live_owned_session_sample_verified']:
+            raise RuntimeError('Healthy owned session sample unexpectedly failed')
+        # Fault injection corrupts only the EXPECTED identity, not the live
+        # OpenVPN child, kernel tunnel, management socket or owner host.
+        # The real private nftables table must relock BEFORE stop_vpn().
+        assert type(self.vpn_identity) is tuple and len(self.vpn_identity) == 6
+        wrong_identity = self.vpn_identity[:-1] + ('__qa_identity_fault__',)
+        self.receipt['isolated_guard_synthetic_identity_loss_relocked'] = (
+            self.sample_owned_provider_or_relock(wrong_identity) is False and
+            self.nft_state == 'RELOCKED')
+        if not self.receipt['isolated_guard_synthetic_identity_loss_relocked']:
+            raise RuntimeError('Synthetic owned session loss did not relock')
+        self._guard_confirm(False)
+        self.receipt['isolated_guard_synthetic_loss_dns_dropped'] = (
+            self._guard_probe_physical_dns())
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
         # Fail-closed before stopping the one owned VPN process. Never unlock.
@@ -1082,6 +1213,9 @@ def main():
            'isolated_guard_relocked_before_vpn_stop':False,
            'isolated_guard_relocked_physical_dns_dropped':False,
            'isolated_guard_removed':False,
+           'isolated_guard_live_owned_session_sample_verified':False,
+           'isolated_guard_synthetic_identity_loss_relocked':False,
+           'isolated_guard_synthetic_loss_dns_dropped':False,
            'physical_owner_kill_switch_verified':False}
     baseline = get_host_snapshot()
     with tempfile.TemporaryDirectory(prefix='oig-hosted-provider-',dir=temp) as path:
@@ -1140,6 +1274,9 @@ def main():
                        rec.get('isolated_guard_relocked_before_vpn_stop') and
                        rec.get('isolated_guard_relocked_physical_dns_dropped') and
                        rec.get('isolated_guard_removed') and
+                       rec.get('isolated_guard_live_owned_session_sample_verified') and
+                       rec.get('isolated_guard_synthetic_identity_loss_relocked') and
+                       rec.get('isolated_guard_synthetic_loss_dns_dropped') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and
