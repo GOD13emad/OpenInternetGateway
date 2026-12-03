@@ -28,9 +28,9 @@ test('Linux real-kernel netns smoke refuses owner-host execution without native 
 
 // The native isolated kernel smoke needs its real positive CI path as well
 // as the negative owner-host guard above. Do not remove the namespace check.
-test('hosted native kernel gate uses a bounded new network namespace and uploads evidence', () => {
-  const workflow = require('node:fs').readFileSync(
-    path.resolve(__dirname, '../../.github/workflows/hosted-linux-native-networkmanager.yml'), 'utf8');
+function assertHostedNativeKernelGate(source) {
+  // Git checkout may use CRLF on Windows; the workflow semantics are identical.
+  const workflow = source.replace(/\r\n/g, '\n');
   const step = workflow.match(/- name: Real isolated kernel dual-stack and forwarding lockdown\n[\s\S]*?(?=\n      - name:)/);
   assert.ok(step, 'positive native kernel execution missing');
   const text = step[0];
@@ -43,4 +43,15 @@ test('hosted native kernel gate uses a bounded new network namespace and uploads
   assert.match(text, /isolatedNetnsVerified/);
   assert.match(text, /productionKillSwitchVerified/);
   assert.match(workflow, /oig-hosted-native-netns\.json/);
+}
+
+test('hosted native kernel gate uses a bounded new network namespace and uploads evidence', () => {
+  const source = require('node:fs').readFileSync(
+    path.resolve(__dirname, '../../.github/workflows/hosted-linux-native-networkmanager.yml'), 'utf8');
+  const lf = source.replace(/\r\n/g, '\n');
+  for (const newline of ['\n', '\r\n']) {
+    const workflow = lf.replace(/\n/g, newline);
+    assertHostedNativeKernelGate(workflow);
+    assert.throws(() => assertHostedNativeKernelGate(workflow.replace('sudo -n /usr/bin/timeout', 'unsafe-command')), /bounded, OS-created isolated netns required/);
+  }
 });
