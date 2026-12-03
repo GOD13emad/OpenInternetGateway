@@ -69,6 +69,9 @@
       "shortcutName": "Open Internet Gateway",
       "allowElevation": false
     },
+    "appImage": {
+      "executableArgs": []
+    },
     "linux": {
       "target": [
         "AppImage",
@@ -93,7 +96,29 @@
     },
     "afterPack": "tools/afterPack.js",
     "deb": {
-      "afterInstall": "build/linux-after-install.sh"
+      "publish": null,
+      "afterInstall": "build/linux-after-install.sh",
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "network-manager",
+        "network-manager-openvpn",
+        "openvpn (>= 2.6)",
+        "python3",
+        "curl",
+        "iproute2",
+        "nftables",
+        "systemd",
+        "systemd-resolved",
+        "ca-certificates"
+      ]
     },
     "afterAllArtifactBuild": "tools/afterAllArtifactBuild.js"
   },
@@ -108,11 +133,8 @@
   "desktopName": "OpenInternetGateway.desktop",
   "overrides": {
     "@electron/get": "5.0.0",
-    "app-builder-lib": {
-      "minimatch": "11.0.4"
-    },
-    "@electron/universal": {
-      "minimatch": "11.0.4"
-    }
+    "cross-spawn@^7": "7.1.2",
+    "minimatch@>=7 <12": "11.0.10",
+    "tar@^7": "8.1.0"
   }
 }
