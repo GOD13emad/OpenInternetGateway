@@ -563,6 +563,26 @@ def offline_leak_guard_regression():
             raise RuntimeError('Unknown sampled loss relock accepted')
     finally:
         globals()['owned_tun_snapshot'] = original_snapshot
+    # Second stop/cleanup after a verified loss-triggered relock must
+    # preserve the locked kernel state rather than treating it as UNKNOWN.
+    already = Trial(Path('/nonexistent/qa-only'), {})
+    already.nft_state = 'RELOCKED'
+    already.nft_touched = True
+    checked = []
+    def verify_locked(allowed):
+        if allowed is not False:
+            raise RuntimeError('Idempotent second stop must remain locked')
+        checked.append(False)
+    already._guard_confirm = verify_locked
+    already.relock_guard()
+    assert checked == [False] and already.nft_state == 'RELOCKED'
+    already.nft_state = 'UNKNOWN'
+    try:
+        already.relock_guard()
+    except RuntimeError as err:
+        assert str(err) == 'Isolated NFT kernel state unknown'
+    else:
+        raise RuntimeError('Unknown nft guard state accepted')
     # Even if kernel relock is UNKNOWN, a test-owned child must be stopped.
     class SyntheticProcess:
         returncode = None
@@ -853,7 +873,9 @@ class Trial:
                 self._guard_batch('RELOCKED'))
             self.receipt['isolated_guard_relocked_physical_dns_dropped'] = (
                 self._guard_probe_physical_dns())
-        elif self.nft_state == 'LOCKED':
+        elif self.nft_state in ('LOCKED', 'RELOCKED'):
+            # Repeated cleanup after a verified loss-triggered relock must
+            # verify kernel DROP again, never mutate or unconditionally PASS.
             self._guard_confirm(False)
         elif self.nft_touched:
             raise RuntimeError('Isolated NFT kernel state unknown')
