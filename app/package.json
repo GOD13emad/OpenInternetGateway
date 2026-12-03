@@ -133,11 +133,8 @@
   "desktopName": "OpenInternetGateway.desktop",
   "overrides": {
     "@electron/get": "5.0.0",
-    "app-builder-lib": {
-      "minimatch": "11.0.4"
-    },
-    "@electron/universal": {
-      "minimatch": "11.0.4"
-    }
+    "cross-spawn@^7": "7.1.2",
+    "minimatch@>=7 <12": "11.0.10",
+    "tar@^7": "8.1.0"
   }
 }

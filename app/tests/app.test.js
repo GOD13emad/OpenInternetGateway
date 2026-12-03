@@ -4,6 +4,38 @@ const fs = require('fs');
 const path = require('path');
 const root = path.resolve(__dirname,'..');
 
+// Build-time dependency security floors, not runtime VPN acceptance.
+// Retain the callable API of legacy minimatch consumers rather than forcing
+// their entire dependency subtree onto the modern named-export API.
+test('build dependency security floors preserve legacy minimatch compatibility', () => {
+  const lock=JSON.parse(fs.readFileSync(path.join(root,'package-lock.json'),'utf8')).packages;
+  const entries=name=>Object.entries(lock).filter(([p])=>p.endsWith('/node_modules/'+name)||p==='node_modules/'+name);
+  const atLeast=(version, floor)=>{
+    const a=version.split('.').map(Number), b=floor.split('.').map(Number);
+    for(let i=0;i<3;i++){if(a[i]!==b[i])return a[i]>b[i];}
+    return true;
+  };
+  for(const [name,floor] of [['cross-spawn','7.1.2'],['tar','8.1.0']]){
+    const copies=entries(name); assert.ok(copies.length,name+' missing from lock');
+    for(const [p,v] of copies)assert.ok(atLeast(v.version,floor),p+' below security floor: '+v.version);
+  }
+  const mm=entries('minimatch');
+  assert.ok(mm.some(([,v])=>atLeast(v.version,'11.0.10')),'modern minimatch must be patched');
+  for(const [p,v] of mm)if(Number(v.version.split('.')[0])>=7)assert.ok(atLeast(v.version,'11.0.10'),p+' below security floor: '+v.version);
+  const resolveMinimatch=(parent)=>{
+    let p=parent;
+    for(;;){
+      const found=lock[(p?p+'/':'')+'node_modules/minimatch'];if(found)return found.version;
+      if(!p)throw new Error('Unresolved minimatch for '+parent);
+      p=p.includes('/node_modules/')?p.slice(0,p.lastIndexOf('/node_modules/')):'';
+    }
+  };
+  for(const [p,v] of Object.entries(lock)){
+    const declared=v.dependencies?.minimatch;
+    if(declared&&/^\^[35]\./.test(declared))assert.equal(resolveMinimatch(p).split('.')[0],declared[1],p+' must retain legacy minimatch major');
+  }
+});
+
 test('renderer exposes all primary product workflows',()=>{
   const html=fs.readFileSync(path.join(root,'src/renderer/index.html'),'utf8');
   for(const text of ['Refresh configs','Repair now','Automatic recovery','Console Gateway','Self-Healing Config Factory','Refresh configs','Diagnostics','Activity','Settings']) assert.match(html,new RegExp(text,'i'));
