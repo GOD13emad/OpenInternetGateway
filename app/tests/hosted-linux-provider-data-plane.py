@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
+import stat
 import socket
 import ssl
 import subprocess
@@ -205,7 +207,105 @@ def verify_dns_route_owned(route, resolver='1.1.1.1'):
     return True
 
 
+def parse_process_stat(raw, pid, parent):
+    # /proc/<pid>/stat comm may contain spaces or parentheses.
+    left, sep, right = raw.rpartition(")")
+    fields = right.split()
+    if (not sep or not left.startswith(str(pid) + " (")
+            or len(fields) < 20 or fields[0] not in ("R", "S", "D")
+            or fields[1] != str(parent) or not fields[19].isdigit()
+            or int(fields[19]) <= 0):
+        raise RuntimeError("Owned OpenVPN process identity unavailable")
+    return int(fields[19])
+
+
+def exact_tun_fdinfo(raw, name):
+    return [line for line in raw.splitlines() if line.startswith("iff:")] == [
+        "iff:\t" + name]
+
+
+def owned_tun_snapshot(process, namespace, executable, name="tun1"):
+    """Read kernel metadata only for the Popen child owned by this trial.
+
+    A userspace TUN descriptor is required; this scoped test does not
+    certify Linux DCO, production IPC, or authorize firewall transitions.
+    No command line, log contents, or credential bytes enter this snapshot.
+    """
+    if os.geteuid() != 0 or process.poll() is not None:
+        raise RuntimeError("Root-owned live child required")
+    base = Path("/proc") / str(process.pid)
+    def start():
+        return parse_process_stat((base / "stat").read_text(),
+                                  process.pid, os.getpid())
+    initial = start()
+    status = (base / "status").read_text()
+    uid = re.findall(r"(?m)^Uid:\s+([0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+)$", status)
+    if len(uid) != 1 or uid[0].split() != ["0"] * 4:
+        raise RuntimeError("OpenVPN process is not root-owned")
+    actual_exe = (base / "exe").stat()
+    expected_exe = Path(executable).stat()
+    exe_key = (expected_exe.st_dev, expected_exe.st_ino)
+    if (actual_exe.st_dev, actual_exe.st_ino) != exe_key:
+        raise RuntimeError("OpenVPN executable identity mismatch")
+    net = (base / "ns/net").stat()
+    expected_net = (Path("/run/netns") / namespace).stat()
+    host_net = Path("/proc/self/ns/net").stat()
+    net_key = (net.st_dev, net.st_ino)
+    if (net_key != (expected_net.st_dev, expected_net.st_ino)
+            or net_key == (host_net.st_dev, host_net.st_ino)):
+        raise RuntimeError("OpenVPN is outside the trial namespace")
+    dev = Path("/dev/net/tun").stat()
+    if not stat.S_ISCHR(dev.st_mode):
+        raise RuntimeError("TUN device is not a character device")
+    fds = list((base / "fd").iterdir())
+    if len(fds) > 256:
+        raise RuntimeError("Unbounded OpenVPN descriptor inventory")
+    matches = []
+    for fd in fds:
+        try:
+            item = fd.stat()
+            if stat.S_ISCHR(item.st_mode) and item.st_rdev == dev.st_rdev:
+                info = (base / "fdinfo" / fd.name).read_text()
+                if len(info) > 16384:
+                    raise RuntimeError("Oversized TUN descriptor evidence")
+                if exact_tun_fdinfo(info, name):
+                    matches.append(fd.name)
+        except FileNotFoundError:
+            continue
+    if len(matches) != 1:
+        raise RuntimeError("Expected exactly one owned userspace TUN descriptor")
+    links = json.loads(sh(["ip", "netns", "exec", namespace,
+                           "ip", "-j", "-d", "link", "show", "dev", name]))
+    if (not isinstance(links, list) or len(links) != 1
+            or links[0].get("ifname") != name
+            or type(links[0].get("ifindex")) is not int
+            or links[0]["ifindex"] <= 0
+            or links[0].get("linkinfo", {}).get("info_kind") != "tun"):
+        raise RuntimeError("Kernel TUN interface identity unavailable")
+    if process.poll() is not None or start() != initial:
+        raise RuntimeError("OpenVPN identity changed during observation")
+    return (process.pid, initial, exe_key, net_key,
+            links[0]["ifindex"], matches[0])
+
+
 def offline_leak_guard_regression():
+    # Synthetic evidence is not a live process or a production receipt.
+    prefix = "123 (openvpn test) S 42 " + "0 " * 17
+    assert parse_process_stat(prefix + "987 0", 123, 42) == 987
+    for raw, pid, parent in ((prefix + "987 0", 124, 42),
+                             (prefix + "987 0", 123, 43),
+                             (prefix.replace(" S ", " Z ") + "987 0", 123, 42),
+                             (prefix + "0 0", 123, 42), ("123 broken", 123, 42)):
+        try:
+            parse_process_stat(raw, pid, parent)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("Invalid process identity accepted")
+    assert exact_tun_fdinfo("pos:\t0\niff:\ttun1\n", "tun1")
+    for raw in ("iff:\ttun10\n", "iff:\ttun1\niff:\ttun1\n",
+                "prefix iff:\ttun1\n", "iff:\ttun2\n", ""):
+        assert not exact_tun_fdinfo(raw, "tun1")
     safe = 'local ::1 dev lo table local\nfe80::/64 dev guest0 proto kernel\nff00::/8 dev guest0\nunreachable default dev lo\n'
     assert verify_ipv6_route_inventory(safe)
     assert verify_ipv6_route_inventory(safe + '2001:4860:1::/48 dev tun1\n')
@@ -311,6 +411,11 @@ class Trial:
                 '--auth-user-pass',str(auth),'--auth-nocache','--auth-retry','none',
                 '--connect-timeout','10','--connect-retry-max','1','--resolv-retry','0',
                 '--verb','3','--log',str(log)]
+        executable = shutil.which("openvpn")
+        if not executable:
+            raise RuntimeError("OpenVPN executable unavailable")
+        self.vpn_executable = str(Path(executable).resolve(strict=True))
+        args[4] = self.vpn_executable
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      start_new_session=True)
@@ -329,6 +434,9 @@ class Trial:
                 self.receipt['trust_checks'] = checks
                 if not all(checks.values()):
                     raise RuntimeError('Provider initialization occurred without all trust proofs')
+                self.vpn_identity = owned_tun_snapshot(
+                    self.proc, self.ns, self.vpn_executable)
+                self.receipt['root_owned_tun_process_verified'] = True
                 return
             if self.proc.poll() is not None:
                 raise RuntimeError('OpenVPN exited before initialization')
@@ -409,6 +517,11 @@ class Trial:
             self.ns_run('ip','-4','route','get','1.1.1.1'))
         self.receipt['ipv6_no_foreign_routes_after_transfer'] = verify_ipv6_route_inventory(
             self.ns_run('ip','-6','route','show','table','all'))
+        self.receipt['same_owned_tun_after_transfer'] = (
+            owned_tun_snapshot(self.proc, self.ns, self.vpn_executable)
+            == self.vpn_identity)
+        if not self.receipt['same_owned_tun_after_transfer']:
+            raise RuntimeError('Owned OpenVPN process or TUN changed during transfer')
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
         if self.proc is None:
@@ -488,7 +601,11 @@ def main():
            'provider':ENDPOINT, 'ca_der_sha256':EXPECTED_CA,'server_cn':EXPECTED_CN,
            'profile_sha256':profile_sha,'public_credential_updated':credential_date,
            'server_identity_verified':False,'public_user_authenticated':False,
-           'data_plane_pass':False,'host_runner_recovered':False}
+           'data_plane_pass':False,'host_runner_recovered':False,
+           'root_owned_tun_process_verified':False,
+           'same_owned_tun_after_transfer':False,
+           'production_session_attestation':False,
+           'production_unlock_authorized':False}
     baseline = get_host_snapshot()
     with tempfile.TemporaryDirectory(prefix='oig-hosted-provider-',dir=temp) as path:
         scratch = Path(path)
@@ -531,6 +648,8 @@ def main():
     rec['completed_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
     rec['pass'] = bool(rec['server_identity_verified'] and rec['public_user_authenticated'] and
                        rec['data_plane_pass'] and rec['tunnel_route_verified_after_transfer'] and
+                       rec.get('root_owned_tun_process_verified') and
+                       rec.get('same_owned_tun_after_transfer') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and
