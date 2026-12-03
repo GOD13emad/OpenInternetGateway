@@ -26,7 +26,9 @@ test('Windows first-Connect CI scope permits only the new DCO convergence QA fix
  const allowed=[...matched[1].matchAll(/'([^']+)'/g)].map(x=>x[1]);
  for(const file of [
   'app/tests/windows-community-dco-fallback-quorum-smoke.py',
-  'app/tests/windows-community-dco-fallback-quorum.test.js'
+  'app/tests/windows-community-dco-fallback-quorum.test.js',
+  'app/tests/windows-community-dco-vendor-msi-download.ps1',
+  'app/tests/windows-community-dco-vendor-msi-download-offline.ps1'
  ]){
   assert.equal(allowed.filter(x=>x===file).length,1,'must explicitly allow '+file);
   assert.equal(paths.split("'"+file+"'").length-1,1,'must trigger only for '+file);
