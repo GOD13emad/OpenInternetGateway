@@ -191,6 +191,47 @@ jobs:
               assert r.get(k) is False, k
           print('HOSTED_USER_SYSTEMD_REAL_LOSS_PROPAGATION_PASS_NO_OWNER_NET')
           PYSYSTEMD
+      - name: Real isolated kernel dual-stack and forwarding lockdown
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
+             "${GITHUB_ACTIONS:-}" == true &&
+             "${GITHUB_REPOSITORY:-}" == GOD13emad/OpenInternetGateway &&
+             "${GITHUB_BASE_REF:-}" == integration/qa-v2520-20261019 &&
+             -n "${GITHUB_RUN_ID:-}" && "$(id -u)" -ne 0 ]] || exit 71
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          if ! command -v openvpn >/dev/null || ! test -x /usr/sbin/nft; then
+            bash app/tools/prepareHostedUbuntuApt.sh
+            sudo -n apt-get update -qq
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openvpn nftables iproute2
+          fi
+          test -c /dev/net/tun
+          test -x /usr/sbin/ip
+          test -x /usr/sbin/nft
+          # The test refuses non-root, host namespace, existing links/routes/tables.
+          # A new namespace has no connection to the runner or owner network.
+          sudo -n /usr/bin/timeout --kill-after=10s 120s /usr/bin/unshare --net /usr/bin/python3 -B -I app/tests/local-linux-nft-kernel-netns-smoke.py --disposable-root-netns | tee "$RUNNER_TEMP/oig-hosted-native-netns.log"
+          python3 -B - "$RUNNER_TEMP" "$(git rev-parse HEAD)" <<'PYNETNS'
+          import json,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          prefix='OIG_NATIVE_ISOLATED_NETNS_KERNEL_RECEIPT='
+          lines=[line[len(prefix):] for line in (root/'oig-hosted-native-netns.log').read_text().splitlines() if line.startswith(prefix)]
+          assert len(lines)==1, 'expected exactly one native receipt'
+          r=json.loads(lines[0])
+          assert r['schema']=='oig-isolated-netns-kernel-v1' and r['pass'] is True
+          for k in ('isolatedNetnsVerified','kernelInitialLockdownVerified','kernelAtomicRelockVerified','forwardPolicyDropVerified','independentLoopbackTlsValidCnAccepted','independentLoopbackTlsWrongCnRejected','unverifiedTunnelUnlockDenied','syntheticTunnelAllowKernelVerified','syntheticTunnelToRelockKernelVerified','isolatedBootTableKernelLockdown','isolatedBootTableIdempotentVerified','isolatedBootOutputDefaultDrop','isolatedBootForwardDefaultDrop'):
+              assert r[k] is True, k
+          for k in ('productionKillSwitchVerified','ownerHostFirewallChanged','ownerHostVpnChanged','vpnAuthenticated','bootPersistenceVerified','rootBootServiceInstalled','authorizedTunnelUnlockVerified','dnsOwnedByVpnVerified'):
+              assert r[k] is False, k
+          for k in ('initialV4DnsDropDelta','initialV6DnsDropDelta','initialForwardDropDelta','relockedV4DnsDropDelta','relockedV6DnsDropDelta','syntheticTransitionRelockV4DropDelta','syntheticTransitionRelockV6DropDelta','syntheticTransitionRelockForwardDropDelta'):
+              assert type(r[k]) is int and r[k]>=8, k
+          r['head']=sys.argv[2]
+          r['scope']='Disposable GitHub-hosted VM, independent fresh kernel network namespace; synthetic links, TLS loopback and relock only; no owner or production network'
+          (root/'oig-hosted-native-netns.json').write_text(json.dumps(r,sort_keys=True,indent=2)+'\n')
+          print('HOSTED_NATIVE_NETNS_DUALSTACK_FORWARD_RELOCK_PASS')
+          PYNETNS
       - name: Real OIG NetworkManager import plus scoped live OpenVPN TUN in isolated Docker netns
         shell: bash
         run: |
@@ -213,5 +254,7 @@ jobs:
             ${{ runner.temp }}/oig-hosted-nm/oig-hosted-nft-executor.json
             ${{ runner.temp }}/oig-hosted-nm/oig-hosted-root-boot-kernel.json
             ${{ runner.temp }}/oig-hosted-systemd-dependency-loss.json
+            ${{ runner.temp }}/oig-hosted-native-netns.json
+            ${{ runner.temp }}/oig-hosted-native-netns.log
           if-no-files-found: warn
           retention-days: 7
