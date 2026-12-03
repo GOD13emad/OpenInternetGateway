@@ -486,13 +486,21 @@ test -s "$out/oig-hosted-root-boot-kernel.json"
 python3 -B - "$out/oig-hosted-root-boot-kernel.json" <<'PYROOTBOOT'
 import json,sys
 r=json.load(open(sys.argv[1],encoding="utf8"))
-assert r.get("schema") == "oig-hosted-root-boot-kernel-v1"
+assert r.get("schema") == "oig-hosted-root-boot-kernel-v2"
 assert r.get("pass") is True
 for field in (
     "isolatedDockerScopeVerified", "kernelInitialLockdownVerified",
     "kernelIdempotentRestartVerified", "kernelTableContentsVerified",
     "outputDefaultDropVerified", "forwardDefaultDropVerified",
-    "isolatedOwnedTableRemoved", "containerRouteDnsBaselineRestored"
+    "isolatedOwnedTableRemoved", "containerRouteDnsBaselineRestored",
+    "supervisorWithheldHeartbeatAfterKernelLoss",
+    "nativeInstalledPathFixtureVerified",
+    "nativeMissingManifestRefused",
+    "nativeWritableModuleRefused",
+    "nativeWritableManifestRefused",
+    "nativeBootstrapCommandVerified",
+    "nativeBootstrapIdempotentVerified",
+    "nativeFixtureRemoved",
 ):
     assert r.get(field) is True, field
 assert type(r.get("physicalIpv4DnsDropDelta")) is int

@@ -271,6 +271,10 @@ def hosted_boot_kernel_receipt_negative_tests():
         "supervisorWithheldHeartbeatAfterKernelLoss",
         "outputDefaultDropVerified", "forwardDefaultDropVerified",
         "isolatedOwnedTableRemoved", "containerRouteDnsBaselineRestored",
+        "nativeInstalledPathFixtureVerified", "nativeMissingManifestRefused",
+        "nativeWritableModuleRefused", "nativeWritableManifestRefused",
+        "nativeBootstrapCommandVerified", "nativeBootstrapIdempotentVerified",
+        "nativeFixtureRemoved",
     ):
         trusted[key] = True
     trusted["physicalIpv4DnsDropDelta"] = 8
@@ -283,6 +287,10 @@ def hosted_boot_kernel_receipt_negative_tests():
         "supervisorWithheldHeartbeatAfterKernelLoss",
         "outputDefaultDropVerified", "forwardDefaultDropVerified",
         "isolatedOwnedTableRemoved", "containerRouteDnsBaselineRestored",
+        "nativeInstalledPathFixtureVerified", "nativeMissingManifestRefused",
+        "nativeWritableModuleRefused", "nativeWritableManifestRefused",
+        "nativeBootstrapCommandVerified", "nativeBootstrapIdempotentVerified",
+        "nativeFixtureRemoved",
     ):
         for invalid in (False, None):
             tampered = copy.deepcopy(trusted)

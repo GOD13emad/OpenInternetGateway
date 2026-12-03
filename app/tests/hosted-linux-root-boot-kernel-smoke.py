@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
+from dataclasses import asdict
 import subprocess
 import sys
 import tempfile
@@ -207,9 +209,113 @@ def probe_dns():
     return drop_count() - before
 
 
+def native_installed_path_fixture(result, backend):
+    """Exercise the unmodified native CLI in a disposable container root.
+
+    This is not a DEB installation, a systemd service, or a reboot test.
+    No owner filesystem or owner network is mounted at these destinations.
+    """
+    scope_guard()
+    root = Path("/opt/open-internet-gateway")
+    config = Path(contract.ROOT_CONFIG_DIR)
+    target = boot.INSTALLED_SCRIPT.parent
+    manifest = config / contract.ROOT_CONFIG_NAME
+    for parent in (root.parent, config.parent):
+        if (parent.resolve(strict=True) != parent or parent.is_mount()
+                or not boot._is_immutable_root_path(parent, regular=False)):
+            raise RuntimeError("Refused non-private container fixture parent")
+    if any(os.path.lexists(p) for p in (root, config)):
+        raise RuntimeError("Refused existing installed-path fixture")
+    initial_tables = backend.tables()
+    if ("inet", boot.TABLE) in initial_tables:
+        raise RuntimeError("Refused existing boot guard before native fixture")
+
+    created = []
+    def invoke():
+        return subprocess.run(
+            ["/usr/bin/python3", "-B", "-I", str(boot.INSTALLED_SCRIPT),
+             "--bootstrap-lockdown"], capture_output=True, timeout=30,
+            env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"},
+            check=False)
+
+    def refused(expected):
+        proc = invoke()
+        return (proc.returncode != 0 and not proc.stdout
+                and ("OIG_ROOT_BOOTSTRAP_REFUSED:" + expected).encode() in proc.stderr
+                and backend.tables() == initial_tables)
+
+    try:
+        for path in (root, config):
+            path.mkdir(mode=0o755)
+            created.append(path)
+        target.mkdir(parents=True, mode=0o755)
+        for name in boot.MODULE_NAMES:
+            src = BACKEND / name
+            if not src.is_file() or src.is_symlink():
+                raise RuntimeError("Untrusted fixture source")
+            dst = target / name
+            with dst.open("xb") as stream:
+                stream.write(src.read_bytes())
+            dst.chmod(0o644)
+        result["nativeInstalledPathFixtureVerified"] = all(
+            boot._is_immutable_root_path(target / name, regular=True)
+            and (target / name).read_bytes() == (BACKEND / name).read_bytes()
+            for name in boot.MODULE_NAMES)
+        if not result["nativeInstalledPathFixtureVerified"]:
+            raise RuntimeError("Native root fixture file provenance not verified")
+        result["nativeMissingManifestRefused"] = refused("ContractError")
+        data = {"schema": contract.SCHEMA, "approved": True, **asdict(APPROVED)}
+        with manifest.open("xb") as stream:
+            stream.write(json.dumps(data, sort_keys=True).encode("utf8"))
+        manifest.chmod(0o600)
+        module = target / "killswitch_nft_executor.py"
+        module.chmod(0o664)
+        result["nativeWritableModuleRefused"] = refused("BootRefused")
+        module.chmod(0o644)
+        manifest.chmod(0o660)
+        result["nativeWritableManifestRefused"] = refused("ContractError")
+        manifest.chmod(0o600)
+        if not all(result[key] is True for key in (
+                "nativeMissingManifestRefused", "nativeWritableModuleRefused",
+                "nativeWritableManifestRefused")):
+            raise RuntimeError("Native trust precondition failed")
+        first = invoke()
+        if first.returncode or first.stdout.strip() != b"OIG_ROOT_BOOT_LOCKED_ONLY=NEW_LOCKED":
+            raise RuntimeError("Native root bootstrap refused: " +
+                               first.stderr.decode("utf8", "replace")[:200])
+        result["nativeBootstrapCommandVerified"] = boot.verify_guard_snapshot(
+            APPROVED, nft_command(["-j", "list", "table", "inet", boot.TABLE]), verifier)
+        repeated = invoke()
+        result["nativeBootstrapIdempotentVerified"] = (
+            repeated.returncode == 0
+            and repeated.stdout.strip() == b"OIG_ROOT_BOOT_LOCKED_ONLY=ALREADY_LOCKED"
+            and boot.verify_guard_snapshot(APPROVED, nft_command(
+                ["-j", "list", "table", "inet", boot.TABLE]), verifier))
+        if not (result["nativeBootstrapCommandVerified"]
+                and result["nativeBootstrapIdempotentVerified"]):
+            raise RuntimeError("Native bootstrap or idempotency not verified")
+        # Delete only the newly created, independently verified fixture table.
+        scope_guard()
+        if not boot.verify_guard_snapshot(APPROVED, nft_command(
+                ["-j", "list", "table", "inet", boot.TABLE]), verifier):
+            raise RuntimeError("Native guard ownership unverified")
+        deletion = subprocess.run(
+            [verifier.NFT_BINARY, "delete", "table", "inet", boot.TABLE],
+            capture_output=True, timeout=8, check=False)
+        if deletion.returncode or backend.tables() != initial_tables:
+            raise RuntimeError("Native guard fixture cleanup not verified")
+    finally:
+        # Only directories exclusively created by this disposable fixture.
+        for path in reversed(created):
+            shutil.rmtree(path)
+        result["nativeFixtureRemoved"] = (
+            not any(os.path.lexists(p) for p in (root, config))
+            and backend.tables() == initial_tables)
+
+
 def new_receipt():
     return {
-        "schema": "oig-hosted-root-boot-kernel-v1",
+        "schema": "oig-hosted-root-boot-kernel-v2",
         "pass": False,
         "isolatedDockerScopeVerified": False,
         "kernelInitialLockdownVerified": False,
@@ -221,6 +327,13 @@ def new_receipt():
         "physicalIpv4DnsDropDelta": 0,
         "isolatedOwnedTableRemoved": False,
         "containerRouteDnsBaselineRestored": False,
+        "nativeInstalledPathFixtureVerified": False,
+        "nativeMissingManifestRefused": False,
+        "nativeWritableModuleRefused": False,
+        "nativeWritableManifestRefused": False,
+        "nativeBootstrapCommandVerified": False,
+        "nativeBootstrapIdempotentVerified": False,
+        "nativeFixtureRemoved": False,
         "productionKillSwitchVerified": False,
         "bootPersistenceVerified": False,
         "installedRootServiceVerified": False,
@@ -241,10 +354,17 @@ def finalize_receipt(result):
         "forwardDefaultDropVerified",
         "isolatedOwnedTableRemoved",
         "containerRouteDnsBaselineRestored",
+        "nativeInstalledPathFixtureVerified",
+        "nativeMissingManifestRefused",
+        "nativeWritableModuleRefused",
+        "nativeWritableManifestRefused",
+        "nativeBootstrapCommandVerified",
+        "nativeBootstrapIdempotentVerified",
+        "nativeFixtureRemoved",
     )
     result["pass"] = (
         type(result) is dict
-        and result.get("schema") == "oig-hosted-root-boot-kernel-v1"
+        and result.get("schema") == "oig-hosted-root-boot-kernel-v2"
         and all(result.get(key) is True for key in required)
         and type(result.get("physicalIpv4DnsDropDelta")) is int
         and result["physicalIpv4DnsDropDelta"] >= 8
@@ -349,6 +469,14 @@ def main():
             except Exception as exc:
                 result.setdefault("failureStage", "ISOLATED_TABLE_CLEANUP")
                 result.setdefault("failureClass", type(exc).__name__)
+        if (backend is not None and result["isolatedOwnedTableRemoved"]
+                and "failureClass" not in result):
+            try:
+                native_installed_path_fixture(result, backend)
+            except Exception as exc:
+                result["failureStage"] = "NATIVE_INSTALLED_PATH_FIXTURE"
+                result["failureClass"] = type(exc).__name__
+                result["failureDetail"] = str(exc)[:240]
         if baseline is not None:
             try:
                 result["containerRouteDnsBaselineRestored"] = snapshot() == baseline
