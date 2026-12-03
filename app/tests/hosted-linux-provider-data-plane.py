@@ -288,8 +288,68 @@ def owned_tun_snapshot(process, namespace, executable, name="tun1"):
             links[0]["ifindex"], matches[0])
 
 
+MAX_SESSION_LOG = 262144
+INITIALIZED = "Initialization Sequence Completed"
+INITIALIZED_EVENT = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? )?" + INITIALIZED)
+SESSION_FAILURE = re.compile(
+    r"AUTH_FAILED|VERIFY[^\r\n]*ERROR|TLS Error:|SIG(?:USR1|HUP|TERM|INT)\b|"
+    r"process restarting|Restart pause|restarting connection|process exiting|"
+    r"Connection reset|Inactivity timeout|TLS handshake failed", re.IGNORECASE)
+
+
+def no_reconnect_observed(first, current):
+    """Bounded QA log corroboration only, NOT continuous session attestation."""
+    if (type(first) is not bytes or type(current) is not bytes or not first
+            or len(current) > MAX_SESSION_LOG or not current.startswith(first)
+            or not first.endswith(b"\n") or not current.endswith(b"\n")):
+        return False
+    try:
+        text = current.decode("utf8", "strict")
+    except UnicodeError:
+        return False
+    if "\x00" in text or SESSION_FAILURE.search(text):
+        return False
+    return sum(INITIALIZED_EVENT.fullmatch(line) is not None
+               for line in text.splitlines()) == 1 and sum(
+        INITIALIZED_EVENT.fullmatch(line) is not None
+        for line in first.decode("utf8", "strict").splitlines()) == 1
+
+
+def private_log_snapshot(path, identity):
+    # Re-open only our precreated root-owned private regular log. No raw
+    # bytes or process identifiers are copied to the public receipt.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if ((st.st_dev, st.st_ino) != identity or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > MAX_SESSION_LOG):
+            raise RuntimeError("Private session log identity unavailable")
+        data = stream.read(MAX_SESSION_LOG + 1)
+        if len(data) > MAX_SESSION_LOG:
+            raise RuntimeError("Private session log exceeds evidence bound")
+        return data
+
+
 def offline_leak_guard_regression():
     # Synthetic evidence is not a live process or a production receipt.
+    first = b"2026-12-03 00:00:00 Initialization Sequence Completed\n"
+    assert no_reconnect_observed(first, first + b"Data Channel: cipher AES-256-GCM\n")
+    push = b"PUSH: Received control message: 'PUSH_REPLY,ping 10,ping-restart 60'\n"
+    assert no_reconnect_observed(push + first, push + first)
+    assert not no_reconnect_observed(first, first + b"\xff\n")
+    assert not no_reconnect_observed(b"unexpected " + first, b"unexpected " + first)
+    for changed in (
+        b"", first[:-1], b"replacement\n" + first, first + first,
+        first + b"SIGUSR1[soft,connection-reset] received, process restarting\n",
+        first + b"Connection reset, restarting\n", first + b"TLS Error: handshake failed\n",
+        first + b"AUTH_FAILED\n", first + b"VERIFY X509NAME ERROR: CN=wrong\n",
+        first + b"SIGTERM[hard,] received, process exiting\n",
+        first + b"x" * 262145,
+    ):
+        assert not no_reconnect_observed(first, changed)
+    assert not no_reconnect_observed(b"", first)
     prefix = "123 (openvpn test) S 42 " + "0 " * 17
     assert parse_process_stat(prefix + "987 0", 123, 42) == 987
     for raw, pid, parent in ((prefix + "987 0", 124, 42),
@@ -407,6 +467,11 @@ class Trial:
         self.receipt['runner_interface'] = outbound
     def start_vpn(self, conf, auth):
         log = self.scratch / 'openvpn.log'
+        with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                               os.O_NOFOLLOW, 0o600), 'wb') as stream:
+            st = os.fstat(stream.fileno())
+            self.log_identity = (st.st_dev, st.st_ino)
+        self.session_log = log
         args = ['ip','netns','exec',self.ns,'openvpn','--config',str(conf),
                 '--auth-user-pass',str(auth),'--auth-nocache','--auth-retry','none',
                 '--connect-timeout','10','--connect-retry-max','1','--resolv-retry','0',
@@ -421,7 +486,11 @@ class Trial:
                                      start_new_session=True)
         deadline = time.monotonic() + 65
         while time.monotonic() < deadline:
-            text = log.read_text(errors='replace') if log.exists() else ''
+            raw = private_log_snapshot(log, self.log_identity)
+            text = raw.decode('utf8', 'strict')
+            if raw and not raw.endswith(b'\n'):
+                time.sleep(.1)
+                continue
             if 'AUTH_FAILED' in text or 'VERIFY ERROR' in text or 'TLS Error:' in text:
                 raise RuntimeError('Provider rejected credentials, trust or TLS')
             if 'Initialization Sequence Completed' in text:
@@ -436,6 +505,9 @@ class Trial:
                     raise RuntimeError('Provider initialization occurred without all trust proofs')
                 self.vpn_identity = owned_tun_snapshot(
                     self.proc, self.ns, self.vpn_executable)
+                self.session_log_initial = private_log_snapshot(log, self.log_identity)
+                if not no_reconnect_observed(raw, self.session_log_initial):
+                    raise RuntimeError('Initial session log evidence incomplete or ambiguous')
                 self.receipt['root_owned_tun_process_verified'] = True
                 return
             if self.proc.poll() is not None:
@@ -522,6 +594,11 @@ class Trial:
             == self.vpn_identity)
         if not self.receipt['same_owned_tun_after_transfer']:
             raise RuntimeError('Owned OpenVPN process or TUN changed during transfer')
+        self.receipt['no_reconnect_observed_in_private_log'] = no_reconnect_observed(
+            self.session_log_initial,
+            private_log_snapshot(self.session_log, self.log_identity))
+        if not self.receipt['no_reconnect_observed_in_private_log']:
+            raise RuntimeError('Observed session log changed, incomplete or reconnect detected')
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
         if self.proc is None:
@@ -604,6 +681,8 @@ def main():
            'data_plane_pass':False,'host_runner_recovered':False,
            'root_owned_tun_process_verified':False,
            'same_owned_tun_after_transfer':False,
+           'no_reconnect_observed_in_private_log':False,
+           'continuous_session_attestation':False,
            'production_session_attestation':False,
            'production_unlock_authorized':False}
     baseline = get_host_snapshot()
@@ -650,6 +729,7 @@ def main():
                        rec['data_plane_pass'] and rec['tunnel_route_verified_after_transfer'] and
                        rec.get('root_owned_tun_process_verified') and
                        rec.get('same_owned_tun_after_transfer') and
+                       rec.get('no_reconnect_observed_in_private_log') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and
