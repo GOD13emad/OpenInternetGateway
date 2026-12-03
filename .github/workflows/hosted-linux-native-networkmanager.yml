@@ -232,6 +232,35 @@ jobs:
           (root/'oig-hosted-native-netns.json').write_text(json.dumps(r,sort_keys=True,indent=2)+'\n')
           print('HOSTED_NATIVE_NETNS_DUALSTACK_FORWARD_RELOCK_PASS')
           PYNETNS
+      - name: Real transient root systemd lifecycle in private network namespace
+        shell: bash
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$GITHUB_REPOSITORY" = GOD13emad/OpenInternetGateway
+          test "$GITHUB_BASE_REF" = integration/qa-v2520-20261019
+          test "$GITHUB_HEAD_REF" = qa/v2.5.20-operator-safety-20261019
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(git status --porcelain)" = ""
+          test -x /usr/sbin/nft
+          test -x /usr/sbin/ip
+          python3 -B app/tests/hosted-linux-systemd-dependency-loss.py --root-lifecycle-hosted-only
+          python3 -B - "$RUNNER_TEMP/oig-hosted-root-systemd-lifecycle.json" "$(git rev-parse HEAD)" <<'PYROOTSYSTEMD'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          r=json.loads(p.read_bytes())
+          assert r['schema']=='oig-hosted-root-systemd-lifecycle-v1' and r['pass'] is True
+          for k in ('privateNamespaceVerified','rootOwnedFixtureVerified','nativeReadyVerified','watchdogHeartbeatAdvanced','stopPreservedLockdown','nativeRestartVerified','syntheticDependentActive','kernelLossStoppedGuardAndDependent','explicitRecoveryVerified','fixtureRemoved'):
+              assert r[k] is True, k
+          for k in ('productionKillSwitchVerified','installedRootServiceVerified','bootPersistenceVerified','ownerNetworkChanged','realNetworkManagerTouched'):
+              assert r[k] is False, k
+          r['head']=sys.argv[2]
+          r['scope']='Transient real root systemd service in a fresh loopback-only network namespace on disposable hosted VM; synthetic dependent only, no persistent enable or reboot'
+          p.write_text(json.dumps(r,sort_keys=True,indent=2)+'\n')
+          print('HOSTED_TRANSIENT_ROOT_SYSTEMD_LIFECYCLE_PASS')
+          PYROOTSYSTEMD
       - name: Real OIG NetworkManager import plus scoped live OpenVPN TUN in isolated Docker netns
         shell: bash
         run: |
@@ -256,5 +285,6 @@ jobs:
             ${{ runner.temp }}/oig-hosted-systemd-dependency-loss.json
             ${{ runner.temp }}/oig-hosted-native-netns.json
             ${{ runner.temp }}/oig-hosted-native-netns.log
+            ${{ runner.temp }}/oig-hosted-root-systemd-lifecycle.json
           if-no-files-found: warn
           retention-days: 7

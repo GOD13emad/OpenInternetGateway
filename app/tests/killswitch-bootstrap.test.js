@@ -39,6 +39,36 @@ test('GitHub-hosted real user-systemd BindsTo loss smoke refuses an owner host',
       'REFUSED: owner host or non-disposable runner');
   });
 
+test('Transient root systemd lifecycle refuses owner host before privilege or network effects',
+  { skip: process.platform !== 'linux' }, () => {
+    const script = path.join(__dirname, 'hosted-linux-systemd-dependency-loss.py');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      !['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY'].includes(name)));
+    const result = spawnSync('python3', ['-B', script, '--root-lifecycle-hosted-only'], {
+      encoding: 'utf8', timeout: 6000, env
+    });
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.equal(result.stderr.trim(), 'REFUSED: owner host or non-disposable runner');
+    const source = fs.readFileSync(script, 'utf8');
+    assert.match(source, /NetworkNamespacePath=/);
+    assert.match(source, /namespace_inode/);
+    assert.match(source, /rootLifecycleReceipt/);
+    assert.match(source, /--supervise-lockdown/);
+    const workflow = fs.readFileSync(path.resolve(__dirname,
+      '../../.github/workflows/hosted-linux-native-networkmanager.yml'), 'utf8').replace(/\r\n/g, '\n');
+    const step = workflow.match(/- name: Real transient root systemd lifecycle in private network namespace\n[\s\S]*?(?=\n      - name:)/);
+    assert.ok(step);
+    const command = 'python3 -B app/tests/hosted-linux-systemd-dependency-loss.py --root-lifecycle-hosted-only';
+    const start = step[0].indexOf(command);
+    assert.ok(start > 0);
+    for (const token of ['RUNNER_ENVIRONMENT', 'github-hosted', 'GITHUB_REPOSITORY', 'GITHUB_BASE_REF', 'GITHUB_HEAD_REF', 'github.event.pull_request.head.sha']) {
+      assert.ok(step[0].slice(0, start).includes(token), token);
+    }
+    assert.match(step[0], /kernelLossStoppedGuardAndDependent/);
+    assert.match(step[0], /bootPersistenceVerified/);
+    assert.match(workflow, /oig-hosted-root-systemd-lifecycle\.json/);
+  });
+
 test('Hosted real root-boot nft Kernel acceptance refuses ordinary Linux host',
   { skip: process.platform !== 'linux' }, () => {
     const script = path.join(__dirname, 'hosted-linux-root-boot-kernel-smoke.py');
