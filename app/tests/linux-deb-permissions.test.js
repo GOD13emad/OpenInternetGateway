@@ -7,6 +7,15 @@ const { spawnSync } = require('node:child_process');
 
 const afterAllArtifactBuild = require('../tools/afterAllArtifactBuild');
 
+// The DEB is modified after FPM has computed its update metadata.
+// OIG's own updater verifies final GitHub SHA-256 assets instead.
+test('Repacked Debian target disables stale electron-builder update metadata', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf8'));
+  assert.equal(pkg.build.deb.publish, null, 'Debian metadata must not advertise pre-repack bytes');
+  assert.ok(pkg.build.linux.target.includes('AppImage'));
+  assert.notEqual(pkg.build.linux.publish, null, 'Do not disable AppImage metadata');
+});
+
 test('Linux DEB hook repairs desktop/icon modes with a compatible fast compressor', {
   skip: process.platform !== 'linux'
 }, async () => {

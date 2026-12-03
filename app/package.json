@@ -96,6 +96,7 @@
     },
     "afterPack": "tools/afterPack.js",
     "deb": {
+      "publish": null,
       "afterInstall": "build/linux-after-install.sh",
       "depends": [
         "libgtk-3-0",
