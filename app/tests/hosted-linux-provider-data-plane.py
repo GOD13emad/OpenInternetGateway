@@ -486,6 +486,27 @@ def relock_on_failed_sample(sample, relock):
     return True
 
 
+def bounded_qa_session_watch(sample, pause=time.sleep):
+    """Four timed, strictly consecutive private root-session observations.
+
+    This is a finite GitHub runner acceptance window, not a production
+    watchdog, daemon, automatic unlock, or real-time event-loop claim.
+    The supplied sample MUST fail-closed and relock on invalid evidence.
+    An exception from the observer or the timer propagates to the existing
+    stop_vpn()/cleanup() path. No recovery may re-open the guarded tunnel.
+    """
+    if not callable(sample) or not callable(pause):
+        raise RuntimeError('Bounded QA watcher callbacks unavailable')
+    verified = 0
+    for index in range(4):
+        if index:
+            pause(0.35)
+        if sample() is not True:
+            return verified, False
+        verified += 1
+    return verified, True
+
+
 def offline_leak_guard_regression():
     # No nft on an owner machine, no accidental control from offline QA.
     fake = Trial(Path('/nonexistent/qa-only'), {})
@@ -516,6 +537,35 @@ def offline_leak_guard_regression():
         assert str(err) == 'unknown-guard-transaction'
     else:
         raise RuntimeError('Uncertain isolated relock was wrongly accepted')
+    # A finite, timed sample window refuses gaps, false samples and errors.
+    ticks, calls = [], []
+    def healthy_sample():
+        calls.append('sample')
+        return True
+    assert bounded_qa_session_watch(healthy_sample,
+        lambda interval: ticks.append(interval)) == (4, True)
+    assert calls == ['sample'] * 4 and ticks == [0.35] * 3
+    calls.clear()
+    def second_sample_lost():
+        calls.append('sample')
+        return relock_on_failed_sample(lambda: len(calls) != 2,
+                                        lambda: calls.append('relocked'))
+    assert bounded_qa_session_watch(second_sample_lost, lambda _: None) == (1, False)
+    assert calls == ['sample','sample','relocked']
+    calls.clear()
+    def second_timer_lost(_):
+        raise RuntimeError('QA-time-source-unavailable')
+    try:
+        bounded_qa_session_watch(healthy_sample, second_timer_lost)
+    except RuntimeError as err:
+        assert str(err) == 'QA-time-source-unavailable'
+    else:
+        raise RuntimeError('Untrusted sampling timer accepted')
+    assert calls == ['sample']
+    for sample, pause in ((None, lambda _: None), (lambda: True, None)):
+        try: bounded_qa_session_watch(sample, pause)
+        except RuntimeError: pass
+        else: raise RuntimeError('Untrusted sampling callback accepted')
     # Exercise the actual scoped observer's branching with synthetic read
     # responses only. No /proc inspection, kernel nft calls or owner egress.
     probe = Trial(Path('/nonexistent/qa-only'), {})
@@ -1093,10 +1143,15 @@ class Trial:
             self.management is not None and self.management.confirm_unchanged())
         if not self.receipt['management_same_session_after_transfer']:
             raise RuntimeError('Management session continuity not observed')
+        count, repeated = bounded_qa_session_watch(
+            lambda: self.sample_owned_provider_or_relock(self.vpn_identity))
+        self.receipt['isolated_guard_bounded_watch_sample_count'] = count
+        self.receipt['isolated_guard_bounded_watch_verified'] = (
+            repeated and count == 4)
         self.receipt['isolated_guard_live_owned_session_sample_verified'] = (
-            self.sample_owned_provider_or_relock(self.vpn_identity))
-        if not self.receipt['isolated_guard_live_owned_session_sample_verified']:
-            raise RuntimeError('Healthy owned session sample unexpectedly failed')
+            self.receipt['isolated_guard_bounded_watch_verified'])
+        if not self.receipt['isolated_guard_bounded_watch_verified']:
+            raise RuntimeError('Bounded sampled session watch did not stay owned')
         # Fault injection corrupts only the EXPECTED identity, not the live
         # OpenVPN child, kernel tunnel, management socket or owner host.
         # The real private nftables table must relock BEFORE stop_vpn().
@@ -1236,6 +1291,8 @@ def main():
            'isolated_guard_relocked_physical_dns_dropped':False,
            'isolated_guard_removed':False,
            'isolated_guard_live_owned_session_sample_verified':False,
+           'isolated_guard_bounded_watch_verified':False,
+           'isolated_guard_bounded_watch_sample_count':0,
            'isolated_guard_synthetic_identity_loss_relocked':False,
            'isolated_guard_synthetic_loss_dns_dropped':False,
            'physical_owner_kill_switch_verified':False}
@@ -1297,6 +1354,8 @@ def main():
                        rec.get('isolated_guard_relocked_physical_dns_dropped') and
                        rec.get('isolated_guard_removed') and
                        rec.get('isolated_guard_live_owned_session_sample_verified') and
+                       rec.get('isolated_guard_bounded_watch_verified') and
+                       rec.get('isolated_guard_bounded_watch_sample_count') == 4 and
                        rec.get('isolated_guard_synthetic_identity_loss_relocked') and
                        rec.get('isolated_guard_synthetic_loss_dns_dropped') and
                        rec.get('configured_dns_route_tunnel_owned') and

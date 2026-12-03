@@ -113,6 +113,10 @@ test('Linux hosted provider uses only isolated nft relock on injected TUN identi
   assert.match(script,/wrong_identity = self\.vpn_identity\[:-1\]/);
   assert.match(script,/isolated_guard_synthetic_identity_loss_relocked/);
   assert.match(script,/isolated_guard_synthetic_loss_dns_dropped/);
+  assert.match(script,/bounded_qa_session_watch/);
+  assert.match(script,/isolated_guard_bounded_watch_sample_count/);
+  assert.match(script,/isolated_guard_bounded_watch_verified/);
+  assert.match(script,/pause\(0\.35\)/);
   assert.match(script,/'continuous_session_attestation':False/);
   assert.match(script,/'production_unlock_authorized':False/);
   const workflow=fs.readFileSync(path.join(__dirname,
