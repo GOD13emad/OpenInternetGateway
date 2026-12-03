@@ -271,7 +271,7 @@ def locked_openvpn_tls_loopback_probe(backend):
                 MANIFEST, backend.rules("output"), backend.rules("forward"))):
         raise RuntimeError("REFUSED: verified locked netns required for TLS")
     script = Path(__file__).resolve().parent / "openvpn-loopback-tls-smoke.py"
-    if not script.is_file() or script.stat().st_size > 16384:
+    if not script.is_file() or script.stat().st_size > 20480:
         raise RuntimeError("REFUSED: fixed TLS smoke missing or oversized")
     source = script.read_text(encoding="utf8")
     if ('"--dev", "null"' not in source

@@ -26,4 +26,5 @@ test('real OpenVPN TLS loopback accepts pinned local CA/CN and rejects wrong CN 
   });
   assert.equal(result.status, 0, result.stderr || result.error?.message || result.stdout);
   assert.match(result.stdout, /PASS: real OpenVPN TLS loopback authenticated peer/);
+  assert.match(result.stdout, /OIG_OWNED_MANAGEMENT_CONNECTED_EXITING_EOF_PASS/);
 });

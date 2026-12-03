@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Private OpenVPN TLS loopback smoke: --dev null, no TUN, routes or DNS changes.
 
-Only localhost TCP is used. Generated certificate private keys never leave a
+Only localhost TCP and a private owned Unix management socket are used.
+Generated certificate private keys never leave a
 TemporaryDirectory; no outside VPN endpoints, systemctl or NetworkManager calls.
 A successful TLS handshake does not prove a working device-wide VPN tunnel.
 """
 import os
 import pathlib
+import pwd
+import stat
+import struct
 import re
 import shutil
 import signal
@@ -87,6 +91,61 @@ def terminate(process):
             process.wait(timeout=2)
 
 
+def connected_state_matches(line, port):
+    # Fixed local dev-null fixture: exact protocol state, both loopback
+    # endpoints, expected peer port, positive timestamp and valid local port.
+    fields = line.split(",")
+    return (len(fields) == 8 and fields[0].isascii() and fields[0].isdigit()
+            and int(fields[0]) > 0 and fields[1:5] ==
+            ["CONNECTED", "SUCCESS", "", "127.0.0.1"]
+            and fields[5:7] == [str(port), "127.0.0.1"]
+            and re.fullmatch(r"[0-9]{1,5}", fields[7]) is not None
+            and 0 < int(fields[7]) <= 65535)
+
+
+def observe_owned_management_exit(process, path, port):
+    """Test read-only state queries and loss on our own disposable child only."""
+    parent = path.parent.stat()
+    node = path.lstat()
+    if (path.parent.resolve() != path.parent or parent.st_uid != os.geteuid()
+            or stat.S_IMODE(parent.st_mode) != 0o700
+            or node.st_uid != os.geteuid() or not stat.S_ISSOCK(node.st_mode)
+            or process.poll() is not None):
+        raise AssertionError("Private management endpoint not trusted")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(4)
+        channel.connect(str(path))
+        credentials = struct.unpack("3i", channel.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if credentials != (process.pid, os.geteuid(), os.getegid()):
+            raise AssertionError("Management endpoint is not our live child")
+        with channel.makefile("rb") as stream:
+            def line():
+                raw = stream.readline(2049)
+                if (not raw or len(raw) > 2048 or not raw.endswith(b"\n")):
+                    raise AssertionError("Missing or oversized management record")
+                return raw.decode("ascii", "strict").rstrip("\r\n")
+            if not re.fullmatch(r">INFO:OpenVPN Management Interface Version [0-9]+ -- type 'help' for more info", line()):
+                raise AssertionError("Unexpected management greeting")
+            channel.sendall(b"state on\n")
+            if line() != "SUCCESS: real-time state notification set to ON":
+                raise AssertionError("Management subscription failed")
+            channel.sendall(b"state\n")
+            if not connected_state_matches(line(), port) or line() != "END":
+                raise AssertionError("Management did not corroborate connected peer")
+            if process.poll() is not None:
+                raise AssertionError("Owned client already stopped")
+            # Deliberate stop of the Popen-owned localhost test child only.
+            # No management control command, TUN, or owner VPN mutation.
+            process.terminate()
+            if not re.fullmatch(r">STATE:[0-9]+,EXITING,SIGTERM,,,,,", line()):
+                raise AssertionError("Management loss event not observed")
+            if stream.read(1) != b"":
+                raise AssertionError("Management stream did not close")
+            process.wait(timeout=4)
+    print("OIG_OWNED_MANAGEMENT_CONNECTED_EXITING_EOF_PASS")
+
+
 def attempt(root, common, port, cert, key, expected_name, trial):
     # A retry must never reuse a preceding attempt's success/log file.
     log = root / ("client-" + expected_name.replace(".", "-") + "-trial-" + str(trial) + ".log")
@@ -99,6 +158,12 @@ def attempt(root, common, port, cert, key, expected_name, trial):
         "--verify-x509-name", expected_name, "name",
         "--cert", str(cert), "--key", str(key), "--connect-retry-max", "1",
         "--log", str(log)]
+    management = root / ("mgmt-" + str(trial) + ".sock")
+    if expected_name == "oig-loopback-server":
+        if os.path.lexists(management):
+            raise AssertionError("Existing management fixture socket")
+        command += ["--management", str(management), "unix",
+                    "--management-client-user", pwd.getpwuid(os.geteuid()).pw_name]
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -106,7 +171,10 @@ def attempt(root, common, port, cert, key, expected_name, trial):
         while time.monotonic() < until:
             data = log.read_text(errors="replace") if log.exists() else ""
             if "Initialization Sequence Completed" in data:
-                return process.poll() is None, data
+                actual = process.poll() is None
+                if actual and expected_name == "oig-loopback-server":
+                    observe_owned_management_exit(process, management, port)
+                return actual, data
             if process.poll() is not None:
                 break
             time.sleep(0.12)
@@ -180,6 +248,15 @@ def classify_tls_attempt(expect_connected, actual, client_log, server_log):
 
 
 def classifier_self_test():
+    good = "1796272975,CONNECTED,SUCCESS,,127.0.0.1,443,127.0.0.1,49152"
+    assert connected_state_matches(good, 443)
+    for invalid in (
+        good.replace("CONNECTED", "RECONNECTING"), good.replace("SUCCESS", "FAIL"),
+        good.replace(",443,", ",444,"), good.replace("127.0.0.1", "192.0.2.1"),
+        good.replace("1796272975", "0"), good.replace("49152", "65536"),
+        good + ",extra", "not-a-state", ">STATE:" + good, good + "\n",
+    ):
+        assert not connected_state_matches(invalid, 443)
     complete = "\n".join(("VERIFY OK: depth=1, CN=OIG-qa-loopback-CA",
                          "VERIFY KU OK", "VERIFY EKU OK",
                          "VERIFY X509NAME OK: CN=oig-loopback-server",
