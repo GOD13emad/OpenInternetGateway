@@ -242,18 +242,43 @@ def curl_probe(curl, target, timeout=15, source=None, diagnostic=None):
         return None
 
 
-def curl_probe_quorum(curl, target, diagnostic, source=None):
-    """Require two real HTTPS successes within three bounded attempts.
+def curl_probe_quorum(curl, target, diagnostic, source=None, *,
+                      expected_index, process):
+    """Bounded route-convergence QA with two *consecutive* genuine HTTPS passes.
 
-    This separates asynchronous Windows DCO route convergence from a
-    persistently broken VPN data-plane. No WFP rule can be accepted if
-    the same running tunnel fails the unfiltered control arm.
-    Only result codes and success counts leave the disposable VM.
+    A route pair visible immediately after OpenVPN initialization can precede
+    usable TCP data flow. Give only the SAME owned DCO tunnel a bounded
+    convergence window: at most six probes, each with a 12-second timeout.
+    Check both owned process liveness and both VPN route indices BEFORE and
+    AFTER every probe; a route/child loss aborts without WFP installation.
+    Intermittent isolated successes never satisfy the control arm.
+    No unfiltered or source-bound diagnostic may substitute for this proof.
     """
+    if (type(expected_index) is not int or expected_index <= 0
+            or process is None or not callable(getattr(process, "poll", None))):
+        raise RuntimeError("OWNED_DCO_QUORUM_GUARD_MISSING")
+    diagnostic["routeStable"] = True
+    diagnostic["ownedProcessAlive"] = True
+
+    def still_ours():
+        if process.poll() is not None:
+            diagnostic["ownedProcessAlive"] = False
+            return False
+        if not all(fullroute.route_indices(prefix) == [expected_index]
+                   for prefix in fullroute.ROUTE_PAIR):
+            diagnostic["routeStable"] = False
+            return False
+        return True
+
     successes = 0
+    consecutive = 0
+    max_consecutive = 0
     last_ip = None
     attempts = []
-    for index in range(3):
+    accepted = False
+    for index in range(6):
+        if not still_ours():
+            break
         sample = {}
         value = curl_probe(curl, target, timeout=12, source=source,
                            diagnostic=sample)
@@ -262,16 +287,25 @@ def curl_probe_quorum(curl, target, diagnostic, source=None):
             "timedOut": bool(sample.get("timedOut", False)),
             "invalidResponse": bool(sample.get("unexpectedResponse", False))
         })
+        if not still_ours():
+            break
         if value is not None:
             successes += 1
+            consecutive += 1
+            max_consecutive = max(max_consecutive, consecutive)
             last_ip = value
-            if successes == 2:
+            if consecutive == 2:
+                accepted = True
                 break
-        if index < 2:
+        else:
+            consecutive = 0
+        if index < 5:
             time.sleep(1.5)
     diagnostic["attempts"] = attempts
     diagnostic["successCount"] = successes
-    return last_ip if successes >= 2 else None
+    diagnostic["maxConsecutiveSuccesses"] = max_consecutive
+    diagnostic["twoConsecutiveSuccesses"] = accepted
+    return last_ip if accepted and diagnostic["routeStable"] and diagnostic["ownedProcessAlive"] else None
 
 
 def main(args):
@@ -412,7 +446,8 @@ def main(args):
         # routes, but there is NO additional WFP filter installed.
         no_wfp_status = {}
         no_wfp_public = curl_probe_quorum(
-            curl, target, diagnostic=no_wfp_status)
+            curl, target, diagnostic=no_wfp_status,
+            expected_index=index, process=proc)
         report["vpnWithoutWfpCurlDiagnostic"] = no_wfp_status
         report["vpnHttpsAllowedWithoutWfp"] = no_wfp_public is not None
         if not report["vpnHttpsAllowedWithoutWfp"]:
@@ -429,7 +464,9 @@ def main(args):
             raise RuntimeError("WFP_FILTER_ARMED_DURING_VPN_NOT_VERIFIED")
         # The exact same curl.exe must still succeed via the DCO interface.
         on_status = {}
-        vpn_public = curl_probe_quorum(curl, target, diagnostic=on_status)
+        vpn_public = curl_probe_quorum(
+            curl, target, diagnostic=on_status,
+            expected_index=index, process=proc)
         if vpn_public is None:
             report["wfpOnCurlDiagnostic"] = on_status
             report["explicitTunSourceCurlAllowedIfFailed"] = (

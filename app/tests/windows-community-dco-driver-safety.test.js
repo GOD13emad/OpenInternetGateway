@@ -144,7 +144,11 @@ test('disposable DCO native WFP packet filter retains narrow scope and never cla
   assert.match(p, /def curl_probe_quorum\(/);
   assert.match(p, /no_wfp_public = curl_probe_quorum\(/);
   assert.match(p, /vpn_public = curl_probe_quorum\(/);
-  assert.match(p, /if successes == 2/);
+  assert.match(p, /if consecutive == 2/);
+  assert.match(p, /for index in range\(6\)/);
+  assert.match(p, /maxConsecutiveSuccesses/);
+  assert.match(p, /expected_index=index, process=proc/);
+  assert.match(workflow, /windows-community-dco-fallback-quorum-smoke\.py/);
   assert.match(p, /diagnostic\["successCount"\] = successes/);
 
   assert.match(p, /vpnHttpsAllowedWithRuleTemporarilyRemoved/);
