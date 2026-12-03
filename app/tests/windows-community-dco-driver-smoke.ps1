@@ -196,6 +196,11 @@ try {
   if($e.schema -cne 'oig-hosted-windows-community-dco-ipv4-fullroute-v1' -or
      -not $e.pass -or -not $e.pinnedPeerVerified -or
      -not $e.dcoRoutePairActive -or -not $e.publicIpv4ViaVpnVerified -or
+     -not $e.httpsProbeDiagnostic.twoConsecutiveSuccesses -or
+     -not $e.httpsProbeDiagnostic.ownedRouteStayedStable -or
+     $e.httpsProbeDiagnostic.maxConsecutiveSuccesses -lt 2 -or
+     $e.httpsProbeDiagnostic.attemptCount -lt 2 -or
+     $e.httpsProbeDiagnostic.attemptCount -gt 4 -or
      -not $e.ownedRoutesRemoved -or -not $e.vpnProcessStopped -or
      -not $e.hostRoutesRestored -or -not $e.hostDnsRestored -or
      $e.ipv6LeakProtectionProven -or $e.dnsLeakProtectionProven -or

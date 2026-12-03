@@ -10,6 +10,30 @@ const root = path.resolve(__dirname, '..');
 const file = path.join(__dirname, 'qa-community-cli-controller.cjs');
 const mod = require('./qa-community-cli-controller.cjs');
 
+test('DCO full-route HTTPS quorum is offline-testable and fail-closed', {
+  skip: process.platform !== 'linux'
+}, () => {
+  const py = path.join(__dirname, 'windows-community-dco-fullroute-qa.py');
+  const script = fs.readFileSync(py, 'utf8');
+  assert.match(script, /def bounded_fullroute_https_probe\(/);
+  assert.match(script, /FULLROUTE_ROUTE_OR_PROCESS_LOST/);
+  assert.match(script, /FULLROUTE_EGRESS_MATCHES_DIRECT/);
+  assert.match(script, /Find-NetRoute -RemoteIPAddress/);
+  assert.match(script, /MSFT_NetRoute/);
+  assert.match(script, /MSFT_NetIPAddress/);
+  assert.match(script, /twoConsecutiveSuccesses/);
+  assert.match(script, /recent\.count\('Initialization Sequence Completed'\) == 1/);
+  assert.match(script, /OIG_HOSTED_DCO_FULL_IPV4_QA/);
+  const result = spawnSync('python3', ['-B', py,
+    '--offline-https-quorum-regression'], {
+    cwd: root, encoding: 'utf8', windowsHide: true, timeout: 8000,
+    env: {...process.env, GITHUB_ACTIONS: 'false',
+      OIG_HOSTED_DCO_DATA_QA: '', OIG_HOSTED_DCO_FULL_IPV4_QA: ''}
+  });
+  assert.equal(result.status, 0, 'pure offline negative cases failed: ' + result.stderr);
+  assert.match(result.stdout, /DCO_IPV4_FULLROUTE_BOUNDED_HTTPS_QUORUM_OFFLINE_PASS/);
+});
+
 test('QA Community controller rejects all owner-host and non-disposable invocations', () => {
   const env = {
     ...process.env, GITHUB_ACTIONS: 'false', RUNNER_ENVIRONMENT: '',

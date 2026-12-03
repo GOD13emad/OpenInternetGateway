@@ -95,6 +95,8 @@ jobs:
         run: |
           python -c "import ast,pathlib; ast.parse(pathlib.Path('app/tests/windows-community-dco-fullroute-qa.py').read_text())"
           if ($LASTEXITCODE -ne 0) { throw 'FULL_IPV4_ROUTE_QA_SYNTAX_INVALID' }
+          python -B app/tests/windows-community-dco-fullroute-qa.py --offline-https-quorum-regression
+          if ($LASTEXITCODE -ne 0) { throw 'FULL_IPV4_ROUTE_HTTPS_QUORUM_NEGATIVE_REGRESSION' }
       - name: Temporary OpenVPN Community DCO IPv4 full-route and owned rollback
         shell: pwsh
         timeout-minutes: 14

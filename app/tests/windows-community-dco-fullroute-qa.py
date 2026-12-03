@@ -56,6 +56,201 @@ def cleanup_owned_pair(prefix, index):
         raise RuntimeError('OWNED_ROUTE_REMAINS_AFTER_CLEANUP')
 
 
+def parse_effective_ipv4_route(raw, target, owned_index, owned_ip):
+    """Strictly compare Windows best route AND selected source IP to DCO.
+
+    A visible /1 pair is insufficient if a more-specific physical /32
+    overrides the HTTPS destination. Windows Find-NetRoute reports the actual
+    best MSFT_NetRoute plus its selected MSFT_NetIPAddress; require exactly
+    one of each and refuse all partial/ambiguous output.
+    """
+    if type(raw) is not str or len(raw) > 2048 or type(owned_index) is not int:
+        raise RuntimeError('FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED')
+    try:
+        destination = ipaddress.IPv4Address(target)
+        owned_source = ipaddress.IPv4Address(owned_ip)
+        value = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError('FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED') from exc
+    if type(value) is not dict or set(value) != {
+            'routeIndex', 'routePrefix', 'sourceIndex', 'sourceIp'}:
+        raise RuntimeError('FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED')
+    if (type(value['routeIndex']) is not int
+            or type(value['sourceIndex']) is not int
+            or type(value['routePrefix']) is not str
+            or type(value['sourceIp']) is not str):
+        raise RuntimeError('FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED')
+    if value['routeIndex'] != owned_index or value['sourceIndex'] != owned_index:
+        return False
+    try:
+        selected = ipaddress.IPv4Address(value['sourceIp'])
+    except ipaddress.AddressValueError as exc:
+        raise RuntimeError('FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED') from exc
+    if selected != owned_source or value['routePrefix'] not in ROUTE_PAIR:
+        return False
+    return destination in ipaddress.IPv4Network(value['routePrefix'])
+
+
+def effective_route_is_dco(target, owned_index, owned_ip):
+    """Read-only fixed PowerShell query; no route/interface mutations."""
+    target = str(ipaddress.IPv4Address(target))  # No caller-provided script.
+    raw = scoped.ps(
+        "$x=@(Find-NetRoute -RemoteIPAddress '" + target +
+        "' -ErrorAction Stop); "
+        "$r=@($x | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetRoute'}); "
+        "$s=@($x | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetIPAddress'}); "
+        "if ($r.Count -ne 1 -or $s.Count -ne 1) {throw 'AMBIGUOUS_EFFECTIVE_ROUTE'}; "
+        "@{routeIndex=[int]$r[0].InterfaceIndex; "
+        "routePrefix=[string]$r[0].DestinationPrefix; "
+        "sourceIndex=[int]$s[0].InterfaceIndex; "
+        "sourceIp=[string]$s[0].IPAddress} | ConvertTo-Json -Compress")
+    return parse_effective_ipv4_route(raw, target, owned_index, owned_ip)
+
+
+def bounded_fullroute_https_probe(baseline, owns_route, probe, diagnostic,
+                                  pause=time.sleep):
+    """Finite HTTPS acceptance, never a repair or a production VPN action.
+
+    One curl error is weak evidence: require TWO consecutive, IDENTICAL
+    public VPN egress addresses, each different from the direct baseline,
+    with owned /1 routes, unchanged TUN and pinned session checked both
+    before and after EVERY attempt. Only the exact transient HTTPS probe
+    failure may be retried. A direct IP, lost ownership, malformed value,
+    changed session, timer failure or unknown exception fails immediately.
+    Raw IP addresses, stderr, credentials and logs are never exported.
+    """
+    if (type(baseline) is not str or not callable(owns_route)
+            or not callable(probe) or type(diagnostic) is not dict
+            or not callable(pause)):
+        raise RuntimeError('FULLROUTE_QUORUM_ARGUMENTS_REFUSED')
+    try:
+        direct = ipaddress.IPv4Address(baseline)
+    except ipaddress.AddressValueError as exc:
+        raise RuntimeError('FULLROUTE_DIRECT_IP_INVALID') from exc
+    if not direct.is_global:
+        raise RuntimeError('FULLROUTE_DIRECT_NOT_PUBLIC')
+    diagnostic.update({'attemptCount': 0, 'transientHttpsFailures': 0,
+                       'httpsSuccessCount': 0, 'maxConsecutiveSuccesses': 0,
+                       'twoConsecutiveSuccesses': False,
+                       'ownedRouteStayedStable': True})
+    last, consecutive = None, 0
+    for index in range(4):
+        if index:
+            pause(0.35)
+        if owns_route() is not True:
+            diagnostic['ownedRouteStayedStable'] = False
+            raise RuntimeError('FULLROUTE_ROUTE_OR_PROCESS_LOST')
+        diagnostic['attemptCount'] += 1
+        try:
+            value = probe()
+        except RuntimeError as exc:
+            if str(exc) != 'HTTPS_EGRESS_PROBE_FAILED':
+                raise
+            diagnostic['transientHttpsFailures'] += 1
+            value = None
+        if owns_route() is not True:
+            diagnostic['ownedRouteStayedStable'] = False
+            raise RuntimeError('FULLROUTE_ROUTE_OR_PROCESS_LOST')
+        if value is None:
+            last, consecutive = None, 0
+            continue
+        if type(value) is not str:
+            raise RuntimeError('FULLROUTE_UNTRUSTED_EGRESS_IP')
+        try:
+            via_vpn = ipaddress.IPv4Address(value)
+        except ipaddress.AddressValueError as exc:
+            raise RuntimeError('FULLROUTE_UNTRUSTED_EGRESS_IP') from exc
+        if not via_vpn.is_global:
+            raise RuntimeError('FULLROUTE_NONPUBLIC_EGRESS_IP')
+        if via_vpn == direct:
+            raise RuntimeError('FULLROUTE_EGRESS_MATCHES_DIRECT')
+        diagnostic['httpsSuccessCount'] += 1
+        consecutive = consecutive + 1 if via_vpn == last else 1
+        last = via_vpn
+        diagnostic['maxConsecutiveSuccesses'] = max(
+            diagnostic['maxConsecutiveSuccesses'], consecutive)
+        if consecutive >= 2:
+            diagnostic['twoConsecutiveSuccesses'] = True
+            return True
+    raise RuntimeError('FULLROUTE_HTTPS_EGRESS_QUORUM_UNREACHED')
+
+
+def offline_route_egress_quorum_regression():
+    """Pure failures, no driver, PowerShell, routing or external probes."""
+    calls=[]
+    failures=iter((RuntimeError('HTTPS_EGRESS_PROBE_FAILED'),
+                   '9.9.9.9', '9.9.9.9'))
+    def retry_probe():
+        calls.append('probe')
+        entry=next(failures)
+        if isinstance(entry, BaseException): raise entry
+        return entry
+    diag={}
+    assert bounded_fullroute_https_probe(
+        '1.1.1.1', lambda: True, retry_probe, diag,
+        pause=lambda seconds: calls.append(('pause',seconds))) is True
+    assert diag['attemptCount']==3 and diag['transientHttpsFailures']==1
+    assert diag['twoConsecutiveSuccesses'] is True
+    assert calls.count('probe')==3
+    for bad in (lambda: '1.1.1.1', lambda: 'invalid-IP',
+                lambda: (_ for _ in ()).throw(RuntimeError('UNKNOWN_NETWORK_FAILURE'))):
+        try: bounded_fullroute_https_probe(
+            '1.1.1.1',lambda: True,bad,{},pause=lambda _: None)
+        except RuntimeError: pass
+        else: raise RuntimeError('Untrusted egress accepted')
+    checks=[True,False]
+    try: bounded_fullroute_https_probe(
+        '1.1.1.1',lambda: checks.pop(0),lambda: '9.9.9.9',{},pause=lambda _:None)
+    except RuntimeError as err: assert str(err)=='FULLROUTE_ROUTE_OR_PROCESS_LOST'
+    else: raise RuntimeError('Lost route after probe accepted')
+    assert bounded_fullroute_https_probe(
+        '1.1.1.1',lambda: True,lambda: '9.9.9.9',{},pause=lambda _:None) is True
+    route = {'routeIndex': 42, 'sourceIndex': 42,
+             'routePrefix': '0.0.0.0/1', 'sourceIp': '10.8.0.2'}
+    assert parse_effective_ipv4_route(
+        json.dumps(route),'9.9.9.9',42,'10.8.0.2') is True
+    for altered in ({**route, 'routeIndex': 7},
+                    {**route, 'sourceIndex': 7},
+                    {**route, 'sourceIp': '10.8.0.9'},
+                    {**route, 'routePrefix': '0.0.0.0/0'},
+                    {**route, 'routePrefix': '128.0.0.0/1'}):
+        assert parse_effective_ipv4_route(
+            json.dumps(altered),'9.9.9.9',42,'10.8.0.2') is False
+    for untrusted in ('{}','[]','{bad-json}',
+                      json.dumps({**route, 'unexpected': True}),
+                      json.dumps({**route, 'routeIndex': True})):
+        try: parse_effective_ipv4_route(untrusted,'9.9.9.9',42,'10.8.0.2')
+        except RuntimeError as err:
+            assert str(err)=='FULLROUTE_EFFECTIVE_ROUTE_UNTRUSTED'
+        else: raise RuntimeError('Ambiguous Windows effective route accepted')
+    exhausted = {}
+    def unreachable():
+        raise RuntimeError('HTTPS_EGRESS_PROBE_FAILED')
+    try:
+        bounded_fullroute_https_probe('1.1.1.1',lambda: True,
+                                     unreachable,exhausted,pause=lambda _:None)
+    except RuntimeError as err:
+        assert str(err)=='FULLROUTE_HTTPS_EGRESS_QUORUM_UNREACHED'
+    else: raise RuntimeError('Four failed HTTPS calls accepted')
+    assert exhausted['attemptCount']==4 and exhausted['transientHttpsFailures']==4
+    # Alternating VPN addresses cannot establish one steady owned egress.
+    changing = iter(('9.9.9.9','8.8.8.8','9.9.9.9','8.8.8.8'))
+    try:
+        bounded_fullroute_https_probe('1.1.1.1',lambda: True,
+                                     lambda: next(changing),{},pause=lambda _:None)
+    except RuntimeError as err:
+        assert str(err)=='FULLROUTE_HTTPS_EGRESS_QUORUM_UNREACHED'
+    else: raise RuntimeError('Unstable egress accepted')
+    def broken_timer(_): raise RuntimeError('QUORUM_TIMER_UNKNOWN')
+    try:
+        bounded_fullroute_https_probe('1.1.1.1',lambda: True,
+                                     unreachable,{},pause=broken_timer)
+    except RuntimeError as err:
+        assert str(err)=='QUORUM_TIMER_UNKNOWN'
+    else: raise RuntimeError('Lost timer accepted')
+    print('DCO_IPV4_FULLROUTE_BOUNDED_HTTPS_QUORUM_OFFLINE_PASS')
+
+
 def check_host_guard(args):
     if os.environ.get('OIG_HOSTED_DCO_FULL_IPV4_QA') != '1':
         raise RuntimeError('FULL_IPV4_QA_EXPLICIT_OPT_IN_MISSING')
@@ -118,7 +313,8 @@ def main(args):
         'pinnedCaSha256': PROVIDER_CA, 'profileSha256': profile_sha,
         'publicCredentialUpdated': updated,
         'pinnedPeerVerified': False, 'dcoRoutePairActive': False,
-        'publicIpv4ViaVpnVerified': False, 'ownedRoutesRemoved': False,
+        'publicIpv4ViaVpnVerified': False, 'httpsProbeDiagnostic': {},
+        'ownedRoutesRemoved': False,
         'vpnProcessStopped': False, 'hostRoutesRestored': False,
         'hostDnsRestored': False,
         'ipv6LeakProtectionProven': False,
@@ -157,7 +353,8 @@ def main(args):
             'Data Channel Offload' not in adapter['InterfaceDescription']):
             raise RuntimeError('FULLROUTE_ADAPTER_UNTRUSTED')
         adapter_index = int(adapter['ifIndex'])
-        if not scoped.interface_ip(args.adapter):
+        owned_vpn_ip = scoped.interface_ip(args.adapter)
+        if not owned_vpn_ip:
             raise RuntimeError('FULLROUTE_DCO_TUNNEL_IP_MISSING')
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
@@ -168,11 +365,27 @@ def main(args):
         if not result['dcoRoutePairActive']:
             raise RuntimeError('FULLROUTE_TWO_SPLIT_ROUTES_MISSING')
         target = pre_resolved_probe_ip
-        tunneled = scoped.echo_ipv4(
-            '--resolve', scoped.PROBE_HOST + ':443:' + target)
-        if tunneled == baseline_ipv4:
-            raise RuntimeError('FULLROUTE_EGRESS_MATCHES_DIRECT')
-        result['publicIpv4ViaVpnVerified'] = True
+        def still_owned():
+            if proc.poll() is not None:
+                return False
+            if not all(route_indices(p) == [adapter_index] for p in ROUTE_PAIR):
+                return False
+            if scoped.interface_ip(args.adapter) != owned_vpn_ip:
+                return False
+            if not effective_route_is_dco(target, adapter_index, owned_vpn_ip):
+                return False
+            # A stale successful initialization record must not hide a
+            # restarted/replaced session during the external HTTPS window.
+            recent = log.read_text(errors='replace')[-180000:]
+            return (recent.count('Initialization Sequence Completed') == 1
+                    and 'VERIFY X509NAME OK: CN=' + PROVIDER_CN in recent
+                    and 'AUTH_FAILED' not in recent)
+        result['httpsProbeDiagnostic'] = {}
+        result['publicIpv4ViaVpnVerified'] = bounded_fullroute_https_probe(
+            baseline_ipv4, still_owned,
+            lambda: scoped.echo_ipv4(
+                '--resolve', scoped.PROBE_HOST + ':443:' + target),
+            result['httpsProbeDiagnostic'])
     except Exception as exc:
         failure = type(exc).__name__ + ':' + str(exc)[:120]
     finally:
@@ -230,10 +443,15 @@ def main(args):
             'fatalError': 'Exiting due to fatal error' in private_log
         }
         result['failureCategory'] = failure[:180]
-        result['pass'] = not failure and all(result[k] for k in (
+        probe = result.get('httpsProbeDiagnostic', {})
+        result['pass'] = bool(not failure and all(result[k] for k in (
             'pinnedPeerVerified', 'dcoRoutePairActive',
             'publicIpv4ViaVpnVerified', 'ownedRoutesRemoved',
             'vpnProcessStopped', 'hostRoutesRestored', 'hostDnsRestored'))
+            and probe.get('twoConsecutiveSuccesses') is True
+            and probe.get('ownedRouteStayedStable') is True
+            and 2 <= probe.get('attemptCount', 0) <= 4
+            and probe.get('maxConsecutiveSuccesses', 0) >= 2)
         with receipt.open('x', encoding='utf-8') as f:
             json.dump(result, f, indent=2)
             f.write('\n')
@@ -243,6 +461,9 @@ def main(args):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--offline-https-quorum-regression']:
+        offline_route_egress_quorum_regression()
+        raise SystemExit(0)
     try:
         parser = argparse.ArgumentParser()
         parser.add_argument('--root', required=True)
