@@ -211,7 +211,13 @@ elif a[:3]==["connection","import","--temporary"] and a[3:6]==["type","openvpn",
     certdir=(pathlib.Path(os.environ["HOME"])/".cert/nm-openvpn"
              if os.environ.get("OIG_NATIVE_STUB_LEGACY")=="1"
              else pathlib.Path(os.environ["XDG_DATA_HOME"])/"networkmanagement/certificates/nm-openvpn")
-    certdir.mkdir(parents=True,exist_ok=True)
+    ownerroot=(pathlib.Path(os.environ["HOME"]) if os.environ.get("OIG_NATIVE_STUB_LEGACY")=="1"
+               else pathlib.Path(os.environ["XDG_DATA_HOME"]))
+    d=ownerroot
+    d.mkdir(mode=0o700,exist_ok=True)
+    for part in certdir.relative_to(ownerroot).parts:
+        d=d/part
+        d.mkdir(mode=0o700,exist_ok=True)
     files={}
     for name in ("ca","cert","key"):
         match=re.search(r"<"+name+r">\\s*(.*?)\\s*</"+name+r">",content,re.S)
@@ -365,7 +371,8 @@ import operator_profile as profile
 import operator_rollback as rollback
 root=Path(os.environ['HOME'])
 directory=root/'.cert'/'nm-openvpn'
-directory.mkdir(parents=True,mode=0o700)
+directory.parent.mkdir(mode=0o700)
+directory.mkdir(mode=0o700)
 stem='oig-native-'+'a'*24
 files={}
 for key in ('ca','cert','key'):

@@ -65,6 +65,7 @@ test('operator QA rollback is name/UUID scoped, independent and never activates 
         OIG_STUB_ROLLBACK_EVENTS: events, PYTHONDONTWRITEBYTECODE: '1',
         XDG_DATA_HOME: path.join(root, 'xdg-data')
       };
+      fs.mkdirSync(env.XDG_DATA_HOME, {mode:0o700});
       function invoke(action, extra = [], id = uuid, label = name) {
         const certificateDirectory = path.join(env.XDG_DATA_HOME,
           'networkmanagement','certificates','nm-openvpn');
