@@ -30,17 +30,39 @@ self="$0"
 [[ -f "$self" && ! -L "$self" ]] || fail 'Run the original regular installer file.'
 [[ "$(stat -c '%s' -- "$self")" -gt "$OIG_PAYLOAD_BYTES" ]] || fail 'Truncated installer.'
 umask 077
-work="$(mktemp -d "${TMPDIR:-/tmp}/oig-installer.XXXXXXXX")" || fail 'Cannot allocate private temporary directory.'
-cleanup() { if [[ -n "${work:-}" && -d "$work" ]]; then rm -rf -- "$work"; fi; }
+work=''
+cleanup() {
+  if [[ -n "$work" && -d "$work" ]]; then rm -rf -- "$work" || return 1; fi
+  work=''
+}
 trap cleanup EXIT
-deb="$work/$(basename "$OIG_PACKAGE")"
-tail -c "$OIG_PAYLOAD_BYTES" -- "$self" > "$deb" || fail 'Cannot extract embedded Debian package.'
+extract_payload() {
+  work="$(mktemp -d "$1/oig-installer.XXXXXXXX")" || { work=''; return 1; }
+  deb="$work/$(basename "$OIG_PACKAGE")"
+  if tail -c "$OIG_PAYLOAD_BYTES" -- "$self" > "$deb"; then return 0; fi
+  cleanup || fail 'Cannot remove partial temporary package.'
+  return 1
+}
+# Default tmpfs may have a user quota smaller than the embedded package.
+# Retry only temporary allocation/extraction, once, in another private dir.
+# Explicit TMPDIR and all digest/metadata verification failures remain strict.
+if ! extract_payload "${TMPDIR:-/tmp}"; then
+  if [[ -n "${TMPDIR:-}" ]]; then fail 'Cannot extract embedded Debian package in TMPDIR.'; fi
+  printf '%s\n' 'Default temporary storage unavailable; retrying in /var/tmp.' >&2
+  extract_payload /var/tmp || fail 'Cannot extract embedded Debian package in default temporary storage.'
+fi
 actual="$(sha256sum -- "$deb" | cut -d' ' -f1)"
 [[ "$actual" == "$OIG_PAYLOAD_SHA256" ]] || fail 'Embedded Debian package SHA-256 mismatch.'
 [[ "$(stat -c '%s' -- "$deb")" -eq "$OIG_PAYLOAD_BYTES" ]] || fail 'Embedded package length mismatch.'
-[[ "$(dpkg-deb -f "$deb" Package)" == 'open-internet-gateway' ]] || fail 'Unexpected Debian package name.'
-[[ "$(dpkg-deb -f "$deb" Version)" == "$OIG_VERSION" ]] || fail 'Unexpected Debian version.'
-[[ "$(dpkg-deb -f "$deb" Architecture)" == "$OIG_ARCH" ]] || fail 'Unexpected Debian architecture.'
+# dpkg-deb also extracts control metadata to temporary storage. Keep it
+# inside the verified private workspace, not the failed default tmpfs.
+read_deb_field() { TMPDIR="$work" dpkg-deb -f "$deb" "$1"; }
+package_name="$(read_deb_field Package)" || fail 'Cannot read Debian package name.'
+package_version="$(read_deb_field Version)" || fail 'Cannot read Debian version.'
+package_arch="$(read_deb_field Architecture)" || fail 'Cannot read Debian architecture.'
+[[ "$package_name" == 'open-internet-gateway' ]] || fail 'Unexpected Debian package name.'
+[[ "$package_version" == "$OIG_VERSION" ]] || fail 'Unexpected Debian version.'
+[[ "$package_arch" == "$OIG_ARCH" ]] || fail 'Unexpected Debian architecture.'
 if [[ "$verify_only" == true ]]; then
   printf 'OIG_LINUX_ONECLICK_EMBEDDED_DEB_VERIFIED version=%s sha256=%s\n' "$OIG_VERSION" "$actual"
   exit 0

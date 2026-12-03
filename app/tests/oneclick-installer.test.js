@@ -192,6 +192,64 @@ test('Linux one-file builder verifies real embedded DEB and refuses tampering or
     fs.writeFileSync(script, '#!/bin/sh\nprintf invoked > "' + sentinel + '"\nexit 91\n');
     fs.chmodSync(script, 0o700);
   }
+  // A bounded fallback for default temporary storage must not weaken package
+  // verification, ignore an explicit TMPDIR, or retain partial payloads.
+  const storageBin = path.join(root, 'storage-bin');
+  const primary = path.join(root, 'primary-tmp');
+  const fallback = path.join(root, 'fallback-tmp');
+  const explicit = path.join(root, 'explicit-tmp');
+  const storageLog = path.join(root, 'storage-attempts');
+  for (const dir of [storageBin, primary, fallback, explicit]) fs.mkdirSync(dir, {mode: 0o700});
+  const realTools = call('sh', ['-c', 'command -v mktemp; command -v tail']);
+  assert.equal(realTools.status, 0, realTools.stderr);
+  const [realMktemp, realTail] = realTools.stdout.trim().split(/\r?\n/);
+  fs.writeFileSync(path.join(storageBin, 'mktemp'), String.raw`#!/bin/sh
+[ "$1" = -d ] && [ "$#" -eq 2 ] || exit 92
+case "$2" in
+  /tmp/oig-installer.*)
+    printf 'primary\n' >> "$OIG_TEST_STORAGE_LOG"
+    [ "$OIG_TEST_STORAGE_MODE" != allocate ] || exit 1
+    exec "$OIG_TEST_REAL_MKTEMP" -d "$OIG_TEST_PRIMARY/oig-installer.XXXXXXXX" ;;
+  /var/tmp/oig-installer.*)
+    printf 'fallback\n' >> "$OIG_TEST_STORAGE_LOG"
+    exec "$OIG_TEST_REAL_MKTEMP" -d "$OIG_TEST_FALLBACK/oig-installer.XXXXXXXX" ;;
+  *) printf 'explicit\n' >> "$OIG_TEST_STORAGE_LOG"; exec "$OIG_TEST_REAL_MKTEMP" "$@" ;;
+esac
+`, {mode: 0o700});
+  fs.writeFileSync(path.join(storageBin, 'tail'), String.raw`#!/bin/sh
+output=$(readlink /proc/$$/fd/1) || exit 92
+case "$output" in
+  "$OIG_TEST_PRIMARY"/*) if [ "$OIG_TEST_STORAGE_MODE" = write ]; then printf partial; exit 1; fi ;;
+  "$OIG_TEST_EXPLICIT"/*) if [ "$OIG_TEST_STORAGE_MODE" = explicit ]; then printf partial; exit 1; fi ;;
+esac
+exec "$OIG_TEST_REAL_TAIL" "$@"
+`, {mode: 0o700});
+  const verifyStorage = (mode, file, temp) => {
+    fs.writeFileSync(storageLog, '');
+    const env = { ...process.env, PATH: [storageBin, mock, process.env.PATH].join(path.delimiter),
+      OIG_TEST_STORAGE_MODE: mode, OIG_TEST_STORAGE_LOG: storageLog,
+      OIG_TEST_PRIMARY: primary, OIG_TEST_FALLBACK: fallback, OIG_TEST_EXPLICIT: explicit,
+      OIG_TEST_REAL_MKTEMP: realMktemp, OIG_TEST_REAL_TAIL: realTail };
+    if (temp) env.TMPDIR = temp; else delete env.TMPDIR;
+    const result = call('bash', [file, '--verify-only'], {env});
+    for (const dir of [primary, fallback, explicit]) assert.deepEqual(fs.readdirSync(dir), [], 'Temporary extraction must be removed');
+    assert.equal(fs.existsSync(sentinel), false, 'Verification must never invoke apt or elevation');
+    return {result, attempts: fs.readFileSync(storageLog, 'utf8').trim().split(/\r?\n/)};
+  };
+  for (const mode of ['allocate', 'write']) {
+    const {result, attempts} = verifyStorage(mode, setup);
+    assert.equal(result.status, 0, mode + ': ' + result.stderr);
+    assert.match(result.stdout, /OIG_LINUX_ONECLICK_EMBEDDED_DEB_VERIFIED/);
+    assert.deepEqual(attempts, ['primary', 'fallback']);
+  }
+  const explicitFailure = verifyStorage('explicit', setup, explicit);
+  assert.notEqual(explicitFailure.result.status, 0);
+  assert.deepEqual(explicitFailure.attempts, ['explicit'], 'Respect explicit TMPDIR on failure');
+  const corruptStorage = verifyStorage('normal', tampered);
+  assert.notEqual(corruptStorage.result.status, 0);
+  assert.match(corruptStorage.result.stderr, /Embedded Debian package SHA-256 mismatch/);
+  assert.deepEqual(corruptStorage.attempts, ['primary'], 'Integrity failure must not trigger fallback');
+
   const nmcli = path.join(mock, 'nmcli');
   fs.writeFileSync(nmcli, '#!/bin/sh\nprintf "vpn\\n"\n');
   fs.chmodSync(nmcli, 0o700);
