@@ -51,6 +51,10 @@ test('Transient root systemd lifecycle refuses owner host before privilege or ne
     assert.equal(result.stderr.trim(), 'REFUSED: owner host or non-disposable runner');
     const source = fs.readFileSync(script, 'utf8');
     assert.match(source, /NetworkNamespacePath=/);
+    assert.match(source, /BindReadOnlyPaths=/);
+    assert.match(source, /ST_RDONLY/);
+    assert.match(source, /hostInstallPathsUnchanged/);
+    assert.match(source, /privateMountFixtureVerified/);
     assert.match(source, /namespace_inode/);
     assert.match(source, /rootLifecycleReceipt/);
     assert.match(source, /--supervise-lockdown/);
@@ -65,6 +69,9 @@ test('Transient root systemd lifecycle refuses owner host before privilege or ne
       assert.ok(step[0].slice(0, start).includes(token), token);
     }
     assert.match(step[0], /kernelLossStoppedGuardAndDependent/);
+    assert.match(step[0], /privateMountFixtureVerified/);
+    assert.match(step[0], /hostInstallPathsUnchanged/);
+    assert.match(step[0], /oig-hosted-root-systemd-lifecycle-v2/);
     assert.match(step[0], /bootPersistenceVerified/);
     assert.match(workflow, /oig-hosted-root-systemd-lifecycle\.json/);
   });

@@ -240,11 +240,18 @@ def root_lifecycle():
         "hosted-linux-root-boot-kernel-smoke.py")), run_name="oig_root_fixture")
     boot, contract, verifier = (fixture[k] for k in ("boot", "contract", "verifier"))
     approved = fixture["APPROVED"]
-    root = Path("/opt/open-internet-gateway")
-    config = Path(contract.ROOT_CONFIG_DIR)
-    target = boot.INSTALLED_SCRIPT.parent
+    # Do not stage privileged code beneath the hosted runner's /opt or
+    # change its ownership/mode. These fixtures are visible at native
+    # installed paths only in the transient service's mount namespace.
+    stage = Path("/run") / (name + "-root-files")
+    staged_opt = stage / "opt"
+    staged_etc = stage / "etc"
+    root = staged_opt / "open-internet-gateway"
+    config = staged_etc / Path(contract.ROOT_CONFIG_DIR).name
+    target = staged_opt / boot.INSTALLED_SCRIPT.parent.relative_to("/opt")
     manifest = config / contract.ROOT_CONFIG_NAME
     entry = target / "qa-namespace-entry.py"
+    service_entry = boot.INSTALLED_SCRIPT.parent / entry.name
     nsname = name + "-root"
     nspath = Path("/run/netns") / nsname
     first = name + "-root-a.service"
@@ -253,13 +260,22 @@ def root_lifecycle():
     dependent = name + "-root-dependent.service"
     rootLifecycleReceipt = temp / "oig-hosted-root-systemd-lifecycle.json"
     units = (first, second, recovery, dependent)
-    for path in (root, config, nspath, rootLifecycleReceipt):
+    for path in (stage, nspath, rootLifecycleReceipt,
+                 Path("/opt/open-internet-gateway"), Path(contract.ROOT_CONFIG_DIR)):
         if os.path.lexists(path):
             refuse("Existing root lifecycle fixture collision")
-    for parent in (root.parent, config.parent):
-        if (parent.resolve(strict=True) != parent or parent.is_mount()
+    for parent in (Path("/"), Path("/run")):
+        if (parent.resolve(strict=True) != parent
                 or not boot._is_immutable_root_path(parent, regular=False)):
-            refuse("Untrusted disposable fixture parent")
+            refuse("Untrusted disposable staging parent: " + str(parent))
+    # Bind destinations must already be real directories, but we do not
+    # depend on their host permissions or write anything beneath them.
+    for parent in (Path("/opt"), Path("/etc")):
+        if parent.resolve(strict=True) != parent or not parent.is_dir():
+            refuse("Unexpected mount destination: " + str(parent))
+    host_paths = {str(p): (p.stat().st_dev, p.stat().st_ino,
+                           p.stat().st_uid, stat.S_IMODE(p.stat().st_mode))
+                  for p in (Path("/opt"), Path("/etc"))}
 
     def privileged(args, *, check=True, timeout=15):
         p = subprocess.run(["/usr/bin/sudo", "-n", *map(str, args)],
@@ -290,13 +306,14 @@ def root_lifecycle():
     scratch_files = []
     required = (
         "privateNamespaceVerified", "rootOwnedFixtureVerified",
+        "privateMountFixtureVerified", "hostInstallPathsUnchanged",
         "nativeReadyVerified", "watchdogHeartbeatAdvanced",
         "stopPreservedLockdown", "nativeRestartVerified",
         "syntheticDependentActive", "kernelLossStoppedGuardAndDependent",
         "explicitRecoveryVerified", "fixtureRemoved",
     )
     record = {
-        "schema": "oig-hosted-root-systemd-lifecycle-v1",
+        "schema": "oig-hosted-root-systemd-lifecycle-v2",
         "pass": False, "productionKillSwitchVerified": False,
         "installedRootServiceVerified": False, "bootPersistenceVerified": False,
         "ownerNetworkChanged": False, "realNetworkManagerTouched": False,
@@ -328,6 +345,8 @@ def root_lifecycle():
     def new_dir(path):
         privileged(["/usr/bin/mkdir", "-m", "0755", path])
         created_dirs.append(path)
+        if not boot._is_immutable_root_path(path, regular=False):
+            refuse("Untrusted created fixture directory: " + str(path))
 
     def put_file(src, dst, mode):
         if os.path.lexists(dst):
@@ -353,17 +372,29 @@ def root_lifecycle():
         assert_namespace()
         attempted_units.append(unit)
         opts = [*properties, "NetworkNamespacePath=" + str(nspath),
+                "BindReadOnlyPaths=" + str(staged_opt) + ":/opt "
+                + str(staged_etc) + ":/etc",
                 "RuntimeMaxSec=90s", "TimeoutStopSec=10s"]
+        mount_ids = [str(v) for p in (staged_opt, staged_etc)
+                     for v in (p.stat().st_dev, p.stat().st_ino)]
         privileged(["/usr/bin/systemd-run", "--unit=" + unit,
                     *["--property=" + v for v in opts],
-                    "/usr/bin/python3", "-B", "-I", entry,
-                    str(namespace_inode), str(host_inode)], timeout=105)
+                    "/usr/bin/python3", "-B", "-I", service_entry,
+                    str(namespace_inode), str(host_inode), *mount_ids], timeout=105)
         if property_of(unit, "ActiveState") != "active":
             refuse("Real systemd notify readiness not observed")
         pid = int(property_of(unit, "MainPID"))
         if pid <= 1 or int(privileged(["/usr/bin/stat", "-Lc", "%i",
                                       f"/proc/{pid}/ns/net"]).stdout) != namespace_inode:
             refuse("Native service not in pinned namespace")
+        # Independently read the running service's mounted filesystems.
+        for logical, staged in (("/opt", staged_opt), ("/etc", staged_etc)):
+            observed = privileged(["/usr/bin/stat", "-Lc", "%d:%i",
+                                   f"/proc/{pid}/root{logical}"]).stdout.decode().strip()
+            expected = f"{staged.stat().st_dev}:{staged.stat().st_ino}"
+            if observed != expected:
+                refuse("Real service mount identity not verified: " + logical)
+        record["privateMountFixtureVerified"] = True
         if not locked():
             refuse("Real kernel lockdown not verified")
 
@@ -385,7 +416,8 @@ def root_lifecycle():
             refuse("Fresh network namespace is not empty")
         record["privateNamespaceVerified"] = True
 
-        for path in (root, root / "resources", root / "resources/backend", target, config):
+        for path in (stage, staged_opt, staged_etc, root, root / "resources",
+                     root / "resources/backend", target, config):
             new_dir(path)
         for module in boot.MODULE_NAMES:
             src = BOOTSTRAP.parent / module
@@ -405,7 +437,13 @@ def root_lifecycle():
         # and a non-loopback interface. exec retains systemd's MainPID.
         entry_src = temp / (name + "-entry.py")
         write_exclusive(entry_src, """import json, os, subprocess, sys
-expected, host = map(int, sys.argv[1:])
+expected, host, opt_dev, opt_ino, etc_dev, etc_ino = map(int, sys.argv[1:])
+for path, device, inode in (('/opt', opt_dev, opt_ino), ('/etc', etc_dev, etc_ino)):
+    st = os.stat(path)
+    if (st.st_dev, st.st_ino) != (device, inode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise SystemExit('REFUSED: service mount identity mismatch')
+    if not os.statvfs(path).f_flag & os.ST_RDONLY:
+        raise SystemExit('REFUSED: service fixture mount is writable')
 actual = os.stat('/proc/self/ns/net').st_ino
 if actual != expected or actual == host:
     raise SystemExit('REFUSED: service network namespace mismatch')
@@ -491,7 +529,13 @@ os.execv('/usr/bin/python3', ['/usr/bin/python3', '-B', '-I', script, '--supervi
         for path in scratch_files:
             path.unlink()
         record["fixtureRemoved"] = cleanup_ok and not any(
-            os.path.lexists(p) for p in (root, config, nspath, *scratch_files))
+            os.path.lexists(p) for p in (stage, nspath, *scratch_files))
+        record["hostInstallPathsUnchanged"] = (
+            not any(os.path.lexists(p) for p in
+                    (Path("/opt/open-internet-gateway"), Path(contract.ROOT_CONFIG_DIR)))
+            and all((Path(p).stat().st_dev, Path(p).stat().st_ino,
+                     Path(p).stat().st_uid, stat.S_IMODE(Path(p).stat().st_mode)) == before
+                    for p, before in host_paths.items()))
         record["pass"] = ("failureClass" not in record and
                           all(record[k] is True for k in required))
         write_exclusive(rootLifecycleReceipt, json.dumps(record, sort_keys=True) + "\n")

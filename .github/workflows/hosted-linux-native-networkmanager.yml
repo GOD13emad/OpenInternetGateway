@@ -251,8 +251,8 @@ jobs:
           import json,pathlib,sys
           p=pathlib.Path(sys.argv[1])
           r=json.loads(p.read_bytes())
-          assert r['schema']=='oig-hosted-root-systemd-lifecycle-v1' and r['pass'] is True
-          for k in ('privateNamespaceVerified','rootOwnedFixtureVerified','nativeReadyVerified','watchdogHeartbeatAdvanced','stopPreservedLockdown','nativeRestartVerified','syntheticDependentActive','kernelLossStoppedGuardAndDependent','explicitRecoveryVerified','fixtureRemoved'):
+          assert r['schema']=='oig-hosted-root-systemd-lifecycle-v2' and r['pass'] is True
+          for k in ('privateNamespaceVerified','rootOwnedFixtureVerified','privateMountFixtureVerified','hostInstallPathsUnchanged','nativeReadyVerified','watchdogHeartbeatAdvanced','stopPreservedLockdown','nativeRestartVerified','syntheticDependentActive','kernelLossStoppedGuardAndDependent','explicitRecoveryVerified','fixtureRemoved'):
               assert r[k] is True, k
           for k in ('productionKillSwitchVerified','installedRootServiceVerified','bootPersistenceVerified','ownerNetworkChanged','realNetworkManagerTouched'):
               assert r[k] is False, k
