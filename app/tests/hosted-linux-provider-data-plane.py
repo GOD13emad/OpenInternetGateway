@@ -17,6 +17,7 @@ import re
 import signal
 import shutil
 import stat
+import struct
 import socket
 import ssl
 import subprocess
@@ -332,7 +333,142 @@ def private_log_snapshot(path, identity):
         return data
 
 
+INITIAL_STATES = frozenset((
+    'CONNECTING', 'RESOLVE', 'TCP_CONNECT', 'WAIT', 'AUTH',
+    'GET_CONFIG', 'ASSIGN_IP', 'ADD_ROUTES',
+))
+
+
+def parse_connected_state(line, peer):
+    """Fixed IPv4 TCP 443 test only: never a production auth receipt."""
+    fields = line.split(',')
+    if (len(fields) != 8 or len(line) > 1024
+            or not fields[0].isascii() or not fields[0].isdigit()
+            or int(fields[0]) <= 0 or fields[1:3] != ['CONNECTED', 'SUCCESS']
+            or fields[4] != peer or fields[5] != '443'
+            or not fields[7].isascii() or not fields[7].isdigit()
+            or not 0 < int(fields[7]) <= 65535):
+        raise RuntimeError('Untrusted management connected state')
+    try:
+        for i in (3, 4, 6):
+            if type(ipaddress.ip_address(fields[i])) is not ipaddress.IPv4Address:
+                raise RuntimeError('Non-IPv4 management state')
+    except ValueError as exc:
+        raise RuntimeError('Invalid management state IP') from exc
+    return line
+
+
+def verified_management_history(history, peer):
+    if not isinstance(history, list) or not 1 <= len(history) <= 32:
+        raise RuntimeError('Missing or unbounded management history')
+    prior = 0
+    for i, line in enumerate(history):
+        if type(line) is not str or len(line) > 1024:
+            raise RuntimeError('Invalid management history record')
+        if i == len(history)-1:
+            parse_connected_state(line, peer)
+        else:
+            fields = line.split(',')
+            if (not 2 <= len(fields) <= 9 or not fields[0].isascii()
+                    or not fields[0].isdigit() or int(fields[0]) <= 0
+                    or fields[1] not in INITIAL_STATES):
+                raise RuntimeError('Unapproved history state before connection')
+        stamp = int(line.split(',',1)[0])
+        if stamp < prior:
+            raise RuntimeError('Out-of-order management state history')
+        prior = stamp
+    return history[-1]
+
+
+class OwnedManagementStates:
+    """Bounded read-only management evidence bound to one root Popen child."""
+    def __init__(self, process, path, peer):
+        if os.geteuid() != 0 or process.poll() is not None:
+            raise RuntimeError('Live root-owned child required for management')
+        parent, node = path.parent.stat(), path.lstat()
+        if (path.parent.resolve() != path.parent or parent.st_uid != 0
+                or stat.S_IMODE(parent.st_mode) != 0o700
+                or node.st_uid != 0 or not stat.S_ISSOCK(node.st_mode)
+                or node.st_nlink != 1):
+            raise RuntimeError('Untrusted private management socket')
+        self.process, self.path, self.peer = process, path, peer
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.stream = None
+        try:
+            self.sock.settimeout(8)
+            self.sock.connect(str(path))
+            creds = struct.unpack('3i', self.sock.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+            if creds != (process.pid, 0, 0) or process.poll() is not None:
+                raise RuntimeError('Management socket is not the owned root OpenVPN child')
+            self.stream = self.sock.makefile('rb')
+            if not re.fullmatch(
+                r">INFO:OpenVPN Management Interface Version [0-9]+ -- type 'help' for more info",
+                    self._line()):
+                raise RuntimeError('Invalid management greeting')
+            self.sock.sendall(b'state on all\n')
+            rows = self._rows()
+            if not rows or rows[0] != 'SUCCESS: real-time state notification set to ON':
+                raise RuntimeError('Management history subscription refused')
+            self.initial = verified_management_history(rows[1:], peer)
+        except Exception:
+            self.close()
+            raise
+
+    def _line(self):
+        raw = self.stream.readline(2049)
+        if not raw or len(raw) > 2048 or not raw.endswith(b'\n'):
+            raise RuntimeError('Management stream closed, partial or oversized')
+        try:
+            return raw.decode('ascii', 'strict').rstrip('\r\n')
+        except UnicodeError as exc:
+            raise RuntimeError('Malformed management state bytes') from exc
+
+    def _rows(self):
+        rows = []
+        for _ in range(34):
+            row = self._line()
+            if row == 'END':
+                return rows
+            if row.startswith('>'):
+                raise RuntimeError('Unexpected async management transition')
+            rows.append(row)
+        raise RuntimeError('Unbounded management response')
+
+    def confirm_unchanged(self):
+        if self.process.poll() is not None:
+            raise RuntimeError('Managed OpenVPN child is no longer live')
+        self.sock.sendall(b'state\n')
+        if self._rows() != [self.initial]:
+            raise RuntimeError('Management session changed or lost')
+        if self.process.poll() is not None:
+            raise RuntimeError('Managed OpenVPN child stopped during observation')
+        return True
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        self.sock.close()
+
+
 def offline_leak_guard_regression():
+    good = '1796273342,CONNECTED,SUCCESS,10.8.0.2,203.0.113.8,443,10.243.254.2,42000'
+    assert parse_connected_state(good, '203.0.113.8') == good
+    for bad in (good.replace('CONNECTED','RECONNECTING'), good.replace('SUCCESS','FAIL'),
+                good.replace('203.0.113.8','203.0.113.9'), good.replace(',443,',',444,'),
+                good.replace('1796273342','0'), good.replace('10.8.0.2','not-an-ip'),
+                good + ',extra', good + '\n', good.replace('42000','65536')):
+        try: parse_connected_state(bad, '203.0.113.8')
+        except RuntimeError: pass
+        else: raise RuntimeError('Invalid management state accepted')
+    assert verified_management_history(['1796273339,CONNECTING,,,,,,',good], '203.0.113.8') == good
+    for history in ((good,good), ('1796273339,RECONNECTING,,,,,,',good),
+                    ('1796273339,EXITING,,,,,,',), ('broken',good),
+                    ('1796273339,CONNECTING,,,,,,',)):
+        try: verified_management_history(list(history), '203.0.113.8')
+        except RuntimeError: pass
+        else: raise RuntimeError('Invalid management history accepted')
     # Synthetic evidence is not a live process or a production receipt.
     first = b"2026-12-03 00:00:00 Initialization Sequence Completed\n"
     assert no_reconnect_observed(first, first + b"Data Channel: cipher AES-256-GCM\n")
@@ -412,6 +548,7 @@ class Trial:
         self.changed_forward = False
         self.forward_before = ''
         self.firewall_undo = []
+        self.management = None
     def ns_run(self, *args, timeout=12):
         return sh(['ip','netns','exec',self.ns,*args], timeout=timeout)
     def create(self):
@@ -463,6 +600,7 @@ class Trial:
         addr = socket.getaddrinfo(ENDPOINT, 443, family=socket.AF_INET,
                                   type=socket.SOCK_STREAM)[0][4][0]
         (nsdir/'hosts').write_text(Path('/etc/hosts').read_text() + '\n' + addr + ' ' + ENDPOINT + '\n')
+        self.provider_peer_ipv4 = addr
         self.receipt['namespace_created'] = True
         self.receipt['runner_interface'] = outbound
     def start_vpn(self, conf, auth):
@@ -472,10 +610,15 @@ class Trial:
             st = os.fstat(stream.fileno())
             self.log_identity = (st.st_dev, st.st_ino)
         self.session_log = log
+        management_socket = self.scratch / 'management.sock'
+        if os.path.lexists(management_socket):
+            raise RuntimeError('Existing private management socket')
         args = ['ip','netns','exec',self.ns,'openvpn','--config',str(conf),
                 '--auth-user-pass',str(auth),'--auth-nocache','--auth-retry','none',
                 '--connect-timeout','10','--connect-retry-max','1','--resolv-retry','0',
-                '--verb','3','--log',str(log)]
+                '--verb','3','--log',str(log),
+                '--management',str(management_socket),'unix',
+                '--management-client-user','root']
         executable = shutil.which("openvpn")
         if not executable:
             raise RuntimeError("OpenVPN executable unavailable")
@@ -508,6 +651,10 @@ class Trial:
                 self.session_log_initial = private_log_snapshot(log, self.log_identity)
                 if not no_reconnect_observed(raw, self.session_log_initial):
                     raise RuntimeError('Initial session log evidence incomplete or ambiguous')
+                self.management = OwnedManagementStates(
+                    self.proc, management_socket, self.provider_peer_ipv4)
+                self.receipt['root_owned_management_peer_verified'] = True
+                self.receipt['management_initial_connected_verified'] = True
                 self.receipt['root_owned_tun_process_verified'] = True
                 return
             if self.proc.poll() is not None:
@@ -599,8 +746,15 @@ class Trial:
             private_log_snapshot(self.session_log, self.log_identity))
         if not self.receipt['no_reconnect_observed_in_private_log']:
             raise RuntimeError('Observed session log changed, incomplete or reconnect detected')
+        self.receipt['management_same_session_after_transfer'] = (
+            self.management is not None and self.management.confirm_unchanged())
+        if not self.receipt['management_same_session_after_transfer']:
+            raise RuntimeError('Management session continuity not observed')
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
+        if self.management is not None:
+            self.management.close()
+            self.management = None
         if self.proc is None:
             return
         if self.proc.poll() is None:
@@ -682,6 +836,9 @@ def main():
            'root_owned_tun_process_verified':False,
            'same_owned_tun_after_transfer':False,
            'no_reconnect_observed_in_private_log':False,
+           'root_owned_management_peer_verified':False,
+           'management_initial_connected_verified':False,
+           'management_same_session_after_transfer':False,
            'continuous_session_attestation':False,
            'production_session_attestation':False,
            'production_unlock_authorized':False}
@@ -730,6 +887,9 @@ def main():
                        rec.get('root_owned_tun_process_verified') and
                        rec.get('same_owned_tun_after_transfer') and
                        rec.get('no_reconnect_observed_in_private_log') and
+                       rec.get('root_owned_management_peer_verified') and
+                       rec.get('management_initial_connected_verified') and
+                       rec.get('management_same_session_after_transfer') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and
