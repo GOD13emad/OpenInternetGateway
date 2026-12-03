@@ -486,22 +486,28 @@ def relock_on_failed_sample(sample, relock):
     return True
 
 
-def bounded_qa_session_watch(sample, pause=time.sleep):
-    """Four timed, strictly consecutive private root-session observations.
+def bounded_qa_session_watch(sample, on_fault, pause=time.sleep):
+    """Four consecutive private root-session checks with immediate relock.
 
-    This is a finite GitHub runner acceptance window, not a production
-    watchdog, daemon, automatic unlock, or real-time event-loop claim.
-    The supplied sample MUST fail-closed and relock on invalid evidence.
-    An exception from the observer or the timer propagates to the existing
-    stop_vpn()/cleanup() path. No recovery may re-open the guarded tunnel.
+    Test-only, NEVER an installed service, persistent watchdog or unlock.
+    Every failed/unknown observation or timer exception invokes the caller's
+    owned-namespace relock; it may already be RELOCKED by a nested observer.
+    This is intentional: idempotent relock must *verify* kernel DROP again.
+    The watcher must never retry, reopen the tunnel or mask a relock error.
     """
-    if not callable(sample) or not callable(pause):
+    if not all(callable(fn) for fn in (sample, on_fault, pause)):
         raise RuntimeError('Bounded QA watcher callbacks unavailable')
     verified = 0
     for index in range(4):
-        if index:
-            pause(0.35)
-        if sample() is not True:
+        try:
+            if index:
+                pause(0.35)
+            result = sample()
+        except Exception:
+            on_fault()  # A timer/observer exception MUST relock immediately.
+            raise
+        if result is not True:
+            on_fault()  # Even a pre-relocked observer revalidates kernel DROP.
             return verified, False
         verified += 1
     return verified, True
@@ -542,30 +548,69 @@ def offline_leak_guard_regression():
     def healthy_sample():
         calls.append('sample')
         return True
-    assert bounded_qa_session_watch(healthy_sample,
+    healthy_relocks = []
+    assert bounded_qa_session_watch(
+        healthy_sample, lambda: healthy_relocks.append('unexpected'),
         lambda interval: ticks.append(interval)) == (4, True)
     assert calls == ['sample'] * 4 and ticks == [0.35] * 3
+    assert healthy_relocks == []
     calls.clear()
     def second_sample_lost():
         calls.append('sample')
         return relock_on_failed_sample(lambda: len(calls) != 2,
                                         lambda: calls.append('relocked'))
-    assert bounded_qa_session_watch(second_sample_lost, lambda _: None) == (1, False)
-    assert calls == ['sample','sample','relocked']
+    assert bounded_qa_session_watch(second_sample_lost,
+        lambda: calls.append('kernel-drop-verified'), lambda _: None) == (1, False)
+    assert calls == ['sample','sample','relocked','kernel-drop-verified']
     calls.clear()
     def second_timer_lost(_):
         raise RuntimeError('QA-time-source-unavailable')
     try:
-        bounded_qa_session_watch(healthy_sample, second_timer_lost)
+        bounded_qa_session_watch(
+            healthy_sample, lambda: calls.append('timer-relocked'),
+            second_timer_lost)
     except RuntimeError as err:
         assert str(err) == 'QA-time-source-unavailable'
     else:
         raise RuntimeError('Untrusted sampling timer accepted')
-    assert calls == ['sample']
-    for sample, pause in ((None, lambda _: None), (lambda: True, None)):
-        try: bounded_qa_session_watch(sample, pause)
+    assert calls == ['sample','timer-relocked']
+    for sample, fault, pause in (
+            (None, lambda: None, lambda _: None),
+            (lambda: True, None, lambda _: None),
+            (lambda: True, lambda: None, None)):
+        try: bounded_qa_session_watch(sample, fault, pause)
         except RuntimeError: pass
         else: raise RuntimeError('Untrusted sampling callback accepted')
+    def untrusted_relock():
+        raise RuntimeError('simulated-watch-relock-failed')
+    try:
+        bounded_qa_session_watch(lambda: False, untrusted_relock, lambda _: None)
+    except RuntimeError as err:
+        assert str(err) == 'simulated-watch-relock-failed'
+    else:
+        raise RuntimeError('Failed watcher relock wrongly counted as recovery')
+    # Regression must prove a loss midway through an active watch window
+    # relocks immediately and suppresses all remaining samples.
+    mid_samples, mid_relocks = [], []
+    def mid_window_probe():
+        mid_samples.append('sample')
+        return len(mid_samples) < 3
+    assert bounded_qa_session_watch(
+        mid_window_probe, on_fault=lambda: mid_relocks.append('kernel-relock'),
+        pause=lambda _: None) == (2, False)
+    assert len(mid_samples) == 3 and mid_relocks == ['kernel-relock']
+    # Timer failure must ALSO directly relock before propagating.
+    mid_relocks.clear()
+    def timer_fault(_): raise RuntimeError('broken-monotonic-clock')
+    try:
+        bounded_qa_session_watch(lambda: True,
+                                 on_fault=lambda: mid_relocks.append('kernel-relock'),
+                                 pause=timer_fault)
+    except RuntimeError as err:
+        assert str(err) == 'broken-monotonic-clock'
+    else:
+        raise RuntimeError('Timer loss was silently accepted')
+    assert mid_relocks == ['kernel-relock']
     # Exercise the actual scoped observer's branching with synthetic read
     # responses only. No /proc inspection, kernel nft calls or owner egress.
     probe = Trial(Path('/nonexistent/qa-only'), {})
@@ -1144,7 +1189,8 @@ class Trial:
         if not self.receipt['management_same_session_after_transfer']:
             raise RuntimeError('Management session continuity not observed')
         count, repeated = bounded_qa_session_watch(
-            lambda: self.sample_owned_provider_or_relock(self.vpn_identity))
+            lambda: self.sample_owned_provider_or_relock(self.vpn_identity),
+            self.relock_guard)
         self.receipt['isolated_guard_bounded_watch_sample_count'] = count
         self.receipt['isolated_guard_bounded_watch_verified'] = (
             repeated and count == 4)
@@ -1152,16 +1198,28 @@ class Trial:
             self.receipt['isolated_guard_bounded_watch_verified'])
         if not self.receipt['isolated_guard_bounded_watch_verified']:
             raise RuntimeError('Bounded sampled session watch did not stay owned')
-        # Fault injection corrupts only the EXPECTED identity, not the live
-        # OpenVPN child, kernel tunnel, management socket or owner host.
-        # The real private nftables table must relock BEFORE stop_vpn().
+        # Inject ONLY a wrong EXPECTED identity on the third observation
+        # of another live, bounded window. The actual OpenVPN child, TUN,
+        # Management socket and network remain untouched until nft relocks.
         assert type(self.vpn_identity) is tuple and len(self.vpn_identity) == 6
         wrong_identity = self.vpn_identity[:-1] + ('__qa_identity_fault__',)
+        probes = 0
+        def midwindow_loss_sample():
+            nonlocal probes
+            probes += 1
+            identity = self.vpn_identity if probes <= 2 else wrong_identity
+            return self.sample_owned_provider_or_relock(identity)
+        good_before_loss, uninterrupted = bounded_qa_session_watch(
+            midwindow_loss_sample, self.relock_guard)
+        self.receipt['isolated_guard_midwindow_loss_probe_count'] = probes
+        self.receipt['isolated_guard_midwindow_loss_preceding_ok'] = good_before_loss
+        self.receipt['isolated_guard_midwindow_loss_relocked'] = (
+            not uninterrupted and probes == 3 and good_before_loss == 2
+            and self.nft_state == 'RELOCKED')
         self.receipt['isolated_guard_synthetic_identity_loss_relocked'] = (
-            self.sample_owned_provider_or_relock(wrong_identity) is False and
-            self.nft_state == 'RELOCKED')
-        if not self.receipt['isolated_guard_synthetic_identity_loss_relocked']:
-            raise RuntimeError('Synthetic owned session loss did not relock')
+            self.receipt['isolated_guard_midwindow_loss_relocked'])
+        if not self.receipt['isolated_guard_midwindow_loss_relocked']:
+            raise RuntimeError('Mid-window owned session loss did not relock')
         self._guard_confirm(False)
         self.receipt['isolated_guard_synthetic_loss_dns_dropped'] = (
             self._guard_probe_physical_dns())
@@ -1293,6 +1351,9 @@ def main():
            'isolated_guard_live_owned_session_sample_verified':False,
            'isolated_guard_bounded_watch_verified':False,
            'isolated_guard_bounded_watch_sample_count':0,
+           'isolated_guard_midwindow_loss_probe_count':0,
+           'isolated_guard_midwindow_loss_preceding_ok':0,
+           'isolated_guard_midwindow_loss_relocked':False,
            'isolated_guard_synthetic_identity_loss_relocked':False,
            'isolated_guard_synthetic_loss_dns_dropped':False,
            'physical_owner_kill_switch_verified':False}
@@ -1356,6 +1417,9 @@ def main():
                        rec.get('isolated_guard_live_owned_session_sample_verified') and
                        rec.get('isolated_guard_bounded_watch_verified') and
                        rec.get('isolated_guard_bounded_watch_sample_count') == 4 and
+                       rec.get('isolated_guard_midwindow_loss_relocked') and
+                       rec.get('isolated_guard_midwindow_loss_probe_count') == 3 and
+                       rec.get('isolated_guard_midwindow_loss_preceding_ok') == 2 and
                        rec.get('isolated_guard_synthetic_identity_loss_relocked') and
                        rec.get('isolated_guard_synthetic_loss_dns_dropped') and
                        rec.get('configured_dns_route_tunnel_owned') and
