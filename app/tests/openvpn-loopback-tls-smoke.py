@@ -7,6 +7,7 @@ A successful TLS handshake does not prove a working device-wide VPN tunnel.
 """
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -105,7 +106,7 @@ def attempt(root, common, port, cert, key, expected_name, trial):
         while time.monotonic() < until:
             data = log.read_text(errors="replace") if log.exists() else ""
             if "Initialization Sequence Completed" in data:
-                return True, data
+                return process.poll() is None, data
             if process.poll() is not None:
                 break
             time.sleep(0.12)
@@ -132,16 +133,46 @@ def classify_tls_attempt(expect_connected, actual, client_log, server_log):
         raise ValueError("Invalid TLS result")
     if not all(type(x) is str for x in (client_log, server_log)):
         raise ValueError("Invalid TLS evidence")
+    # These are evidence requirements for our generated localhost fixture,
+    # not a production session attestation or an authorization to unlock.
+    # Match complete event lines, accepting OpenVPN's usual timestamp prefix.
+    lines = [re.sub(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? ", "", line)
+             for line in client_log.splitlines()]
+    positive = (
+        "VERIFY OK: depth=1, CN=OIG-qa-loopback-CA",
+        "VERIFY KU OK",
+        "VERIFY EKU OK",
+        "VERIFY X509NAME OK: CN=oig-loopback-server",
+        "VERIFY OK: depth=0, CN=oig-loopback-server",
+        "Initialization Sequence Completed",
+    )
+    wrong_cn = ("VERIFY X509NAME ERROR: CN=oig-loopback-server, "
+                "must be wrong-oig-loopback-server")
+    wrong_name = any("VERIFY X509NAME ERROR" in line for line in lines)
+    other_trust_failure = any(
+        tag in line for line in lines
+        for tag in ("VERIFY ERROR", "VERIFY KU ERROR", "VERIFY EKU ERROR", "AUTH_FAILED"))
+    if other_trust_failure:
+        return "FAIL"
     if expect_connected:
-        if actual and "VERIFY X509NAME ERROR" not in client_log:
-            return "PASS"
-        if "VERIFY X509NAME ERROR" in client_log:
+        if wrong_name:
             return "FAIL"
-    else:
         if actual:
-            return "FAIL"
-        if "VERIFY X509NAME ERROR" in client_log:
+            # Fresh log per attempt; all six events must appear exactly once
+            # in order. A successful initialization alone is insufficient.
+            if not all(lines.count(event) == 1 for event in positive):
+                return "FAIL"
+            if [lines.index(event) for event in positive] != sorted(
+                    lines.index(event) for event in positive):
+                return "FAIL"
             return "PASS"
+    else:
+        if actual or positive[-1] in lines:
+            return "FAIL"
+        if wrong_name:
+            return "PASS" if lines.count(wrong_cn) == 1 else "FAIL"
+    if positive[-1] in lines:
+        return "FAIL"
     if any(token in client_log or token in server_log
            for token in TRANSIENT_TLS_ERRORS):
         return "RETRY"
@@ -149,8 +180,31 @@ def classify_tls_attempt(expect_connected, actual, client_log, server_log):
 
 
 def classifier_self_test():
-    assert classify_tls_attempt(True, True, "Initialization Sequence Completed", "") == "PASS"
-    assert classify_tls_attempt(False, False, "VERIFY X509NAME ERROR", "") == "PASS"
+    complete = "\n".join(("VERIFY OK: depth=1, CN=OIG-qa-loopback-CA",
+                         "VERIFY KU OK", "VERIFY EKU OK",
+                         "VERIFY X509NAME OK: CN=oig-loopback-server",
+                         "VERIFY OK: depth=0, CN=oig-loopback-server",
+                         "Initialization Sequence Completed"))
+    assert classify_tls_attempt(True, True, complete, "") == "PASS"
+    assert classify_tls_attempt(True, True, "Initialization Sequence Completed", "") == "FAIL"
+    for line in complete.splitlines():
+        missing = "\n".join(x for x in complete.splitlines() if x != line)
+        assert classify_tls_attempt(True, True, missing, "") == "FAIL"
+    assert classify_tls_attempt(True, False, complete, "") == "FAIL"
+    assert classify_tls_attempt(True, True, complete + "\nVERIFY ERROR: certificate revoked", "") == "FAIL"
+    assert classify_tls_attempt(True, True, "\n".join(reversed(complete.splitlines())), "") == "FAIL"
+    assert classify_tls_attempt(True, True, complete.replace("CN=oig-loopback-server", "CN=oig-loopback-server-other"), "") == "FAIL"
+    assert classify_tls_attempt(True, True, complete + "\n" + complete, "") == "FAIL"
+    assert classify_tls_attempt(True, True, complete.replace(
+        "VERIFY KU OK", "untrusted prefix VERIFY KU OK"), "") == "FAIL"
+    stamped = "\n".join("2026-01-01 00:00:00 " + line for line in complete.splitlines())
+    assert classify_tls_attempt(True, True, stamped, "") == "PASS"
+    wrong = ("VERIFY X509NAME ERROR: CN=oig-loopback-server, "
+             "must be wrong-oig-loopback-server")
+    assert classify_tls_attempt(False, False, wrong, "") == "PASS"
+    assert classify_tls_attempt(False, False, "VERIFY X509NAME ERROR", "") == "FAIL"
+    assert classify_tls_attempt(False, False, wrong + "\nInitialization Sequence Completed", "") == "FAIL"
+    assert classify_tls_attempt(False, False, wrong + "\nVERIFY ERROR: expired", "") == "FAIL"
     for actual, log in ((True, "Initialization Sequence Completed"),
                         (True, "VERIFY X509NAME ERROR"),
                         (False, "irrelevant failure")):
