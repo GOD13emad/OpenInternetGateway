@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/hosted-windows-community-dco.yml'
       - 'app/tests/windows-community-dco-driver-smoke.ps1'
+      - 'app/tests/windows-community-dco-vendor-msi-download.ps1'
+      - 'app/tests/windows-community-dco-vendor-msi-download-offline.ps1'
       - 'app/tests/windows-community-dco-tunnel-qa.py'
       - 'app/tests/windows-community-dco-fullroute-qa.py'
       - 'app/tests/windows-community-dco-dualstack-dns-policy-qa.py'
@@ -25,6 +27,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Verify pinned vendor MSI retry is bounded and fail-closed OFFLINE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./app/tests/windows-community-dco-vendor-msi-download-offline.ps1
       - name: Pinned official Community 2.7.9 ovpn-dco driver install and owned teardown
         shell: pwsh
         timeout-minutes: 12

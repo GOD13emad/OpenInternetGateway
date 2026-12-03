@@ -7,6 +7,25 @@ const tests = __dirname;
 const script = fs.readFileSync(path.join(tests, 'windows-community-dco-driver-smoke.ps1'), 'utf8');
 const workflow = fs.readFileSync(path.join(tests, '..', '..', '.github', 'workflows', 'hosted-windows-community-dco.yml'), 'utf8');
 
+test('DCO official MSI download retries only in bounded private QA with immutable pins', () => {
+  const helper = fs.readFileSync(path.join(tests,
+    'windows-community-dco-vendor-msi-download.ps1'), 'utf8');
+  const offline = fs.readFileSync(path.join(tests,
+    'windows-community-dco-vendor-msi-download-offline.ps1'), 'utf8');
+  assert.match(script, /Invoke-PinnedVendorMsiDownload -Destination \$msi -ExpectedSHA256 \$expectedMsi -ExpectedBytes 5906432/);
+  assert.match(script, /vendorMsiDownloadAttempts=\$vendorMsiDownloadAttempts/);
+  assert.match(helper, /https:\/\/build\.openvpn\.net\/downloads\/releases\/OpenVPN-2\.7\.9-I001-amd64\.msi/);
+  assert.match(helper, /-MaximumRedirection 0/);
+  assert.match(helper, /for\(\$attempt=1;\$attempt -le 3;\$attempt\+\+\)/);
+  assert.match(helper, /VENDOR_MSI_SHA256_MISMATCH/);
+  assert.match(helper, /VENDOR_MSI_SIZE_MISMATCH/);
+  assert.match(helper, /PINNED_VENDOR_MSI_DOWNLOAD_UNAVAILABLE_AFTER_THREE_ATTEMPTS/);
+  assert.match(offline, /DCO_PINNED_VENDOR_MSI_BOUNDED_RETRY_OFFLINE_PASS/);
+  assert.match(offline, /CORRUPT_MSI_WAS_RETRIED/);
+  assert.match(workflow, /Verify pinned vendor MSI retry is bounded and fail-closed OFFLINE/);
+  assert.ok(workflow.includes('windows-community-dco-vendor-msi-download-offline.ps1'));
+});
+
 test('ovpn-dco installation stays in disposable Windows QA, outside the package', () => {
   for (const marker of [
     'GITHUB_ACTIONS','RUNNER_OS','RUNNER_ENVIRONMENT','GITHUB_REPOSITORY',

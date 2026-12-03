@@ -32,7 +32,7 @@ if((Split-Path -Parent $Receipt) -cne $env:RUNNER_TEMP -or (Test-Path -LiteralPa
 }
 $expectedMsi='47abc38a15c217b848fe099332a8523500fcbf2ebf8a1eaa7d5648c6e75079aa'
 $expectedExe='0b9b5ad60279b912ae826da5e13a57750fdc918d9ec28b73f031aaffef8dd485'
-$msiUrl='https://build.openvpn.net/downloads/releases/OpenVPN-2.7.9-I001-amd64.msi'
+. (Join-Path $PSScriptRoot 'windows-community-dco-vendor-msi-download.ps1')
 $services=@('OpenVPNService','OpenVPNServiceInteractive','OpenVPNServiceLegacy','OpenVPNServiceUser')
 $installedExe='C:\Program Files\OpenVPN\bin\openvpn.exe'
 $tapctl='C:\Program Files\OpenVPN\bin\tapctl.exe'
@@ -98,12 +98,9 @@ $leakPolicyReceipt=Join-Path $env:RUNNER_TEMP 'oig-dco-leak-policy.json'
 $tunReceipt=Join-Path $env:RUNNER_TEMP 'oig-dco-scoped-tunnel.json'
 $fullIpv4Receipt=Join-Path $env:RUNNER_TEMP 'oig-dco-fullroute-ipv4.json'
 $networkRestored=$false;$servicesRestored=$false;$driverStoreRestored=$false;$failure=''
+$vendorMsiDownloadAttempts=0
 try {
- Invoke-WebRequest -Uri $msiUrl -OutFile $msi -TimeoutSec 90 -MaximumRedirection 0 -ErrorAction Stop | Out-Null
- if((Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedMsi){
-  throw 'VENDOR_MSI_SHA256_MISMATCH'
- }
- if((Get-Item $msi).Length -ne 5906432){throw 'VENDOR_MSI_SIZE_MISMATCH'}
+ $vendorMsiDownloadAttempts=Invoke-PinnedVendorMsiDownload -Destination $msi -ExpectedSHA256 $expectedMsi -ExpectedBytes 5906432
  $installAttempted=$true
  Run-Msi '/i' $msi
  $installed=$true
@@ -364,6 +361,7 @@ $report=[ordered]@{
  schema='oig-disposable-windows-dco-driver-lifecycle-v1'
  sourceSha=$env:GITHUB_SHA
  pinnedMsiSHA256=$expectedMsi
+ vendorMsiDownloadAttempts=$vendorMsiDownloadAttempts
  pinnedOpenvpnExeSHA256=$expectedExe
  driver='ovpn-dco'
  installedOriginalVendorMsi=$installed
