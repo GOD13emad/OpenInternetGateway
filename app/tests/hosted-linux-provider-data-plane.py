@@ -380,6 +380,12 @@ def verified_management_history(history, peer):
     return history[-1]
 
 
+def exit_event_matches(event):
+    return (type(event) is str and
+            re.fullmatch(r">STATE:[1-9][0-9]*,EXITING,SIGTERM,,,,,", event)
+            is not None)
+
+
 class OwnedManagementStates:
     """Bounded read-only management evidence bound to one root Popen child."""
     def __init__(self, process, path, peer):
@@ -445,6 +451,13 @@ class OwnedManagementStates:
             raise RuntimeError('Managed OpenVPN child stopped during observation')
         return True
 
+    def confirm_exit(self):
+        if not exit_event_matches(self._line()):
+            raise RuntimeError('Expected owned OpenVPN SIGTERM exit event absent')
+        if self.stream.read(1) != b'':
+            raise RuntimeError('Owned OpenVPN management connection did not close')
+        return True
+
     def close(self):
         if self.stream is not None:
             self.stream.close()
@@ -453,6 +466,13 @@ class OwnedManagementStates:
 
 
 def offline_leak_guard_regression():
+    assert exit_event_matches('>STATE:1796273342,EXITING,SIGTERM,,,,,')
+    for event in ('', 'EXITING', '>STATE:0,EXITING,SIGTERM,,,,,',
+                  '>STATE:1796273342,CONNECTED,SUCCESS,,,,,',
+                  '>STATE:1796273342,EXITING,SIGUSR1,,,,,',
+                  '>STATE:1796273342,EXITING,SIGTERM,,,,,extra',
+                  '>STATE:1796273342,EXITING,SIGTERM,,,,,\n'):
+        assert not exit_event_matches(event)
     good = '1796273342,CONNECTED,SUCCESS,10.8.0.2,203.0.113.8,443,10.243.254.2,42000'
     assert parse_connected_state(good, '203.0.113.8') == good
     for bad in (good.replace('CONNECTED','RECONNECTING'), good.replace('SUCCESS','FAIL'),
@@ -752,10 +772,10 @@ class Trial:
             raise RuntimeError('Management session continuity not observed')
         self.receipt['data_plane_pass'] = True
     def stop_vpn(self):
-        if self.management is not None:
-            self.management.close()
-            self.management = None
         if self.proc is None:
+            if self.management is not None:
+                self.management.close()
+                self.management = None
             return
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
@@ -764,8 +784,21 @@ class Trial:
                 self.proc.kill()
                 self.proc.wait(timeout=4)
                 self.receipt['openvpn_forced_kill'] = True
+        manager, self.management = self.management, None
+        shutdown_error = None
+        if manager is not None:
+            try:
+                if (self.receipt.get('data_plane_pass')
+                        and not self.receipt.get('openvpn_forced_kill')):
+                    self.receipt['management_exit_and_eof_verified'] = manager.confirm_exit()
+            except Exception as exc:
+                shutdown_error = exc
+            finally:
+                manager.close()
         self.receipt['openvpn_exit_code'] = self.proc.returncode
         self.proc = None
+        if shutdown_error is not None:
+            raise shutdown_error
     def cleanup(self):
         errors = []
         try:self.stop_vpn()
@@ -839,6 +872,7 @@ def main():
            'root_owned_management_peer_verified':False,
            'management_initial_connected_verified':False,
            'management_same_session_after_transfer':False,
+           'management_exit_and_eof_verified':False,
            'continuous_session_attestation':False,
            'production_session_attestation':False,
            'production_unlock_authorized':False}
@@ -890,6 +924,7 @@ def main():
                        rec.get('root_owned_management_peer_verified') and
                        rec.get('management_initial_connected_verified') and
                        rec.get('management_same_session_after_transfer') and
+                       rec.get('management_exit_and_eof_verified') and
                        rec.get('configured_dns_route_tunnel_owned') and
                        rec.get('configured_dns_resolver_clean') and
                        rec.get('namespace_resolver_effective') and
