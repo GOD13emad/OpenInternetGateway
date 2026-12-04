@@ -75,6 +75,9 @@ test('only actual status rendering asserts the DOM marker after all status field
   assert.ok(statusMethod.indexOf("dataset.oigStatusRendered = '1'") >
     statusMethod.indexOf("setText('factorySource'"));
   assert.match(main, /await waitForQaStatusRendered\(win\.webContents\)/);
+  assert.match(main, /backgroundThrottling: process.env.OIG_CAPTURE_ONLY !== '1'/);
+  assert.match(main, /win\.webContents\.invalidate\(\)/);
+  assert.match(main, /QA DOM still displays the initial connection placeholder/);
   assert.match(main, /if \(process\.env\.OIG_CAPTURE_ONLY === '1'\)/);
   assert.match(main, /fs\.writeFileSync\(process\.env\.OIG_CAPTURE_PATH, image\.toPNG\(\), \{ flag: 'wx' \}\)/);
   assert.match(main, /if \(captureSucceeded\) app\.exit\(0\);\s*else app\.exit\(78\);/);

@@ -85,7 +85,9 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
       preload: path.join(__dirname, '..', 'preload', 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // Capture-only QA stays hidden but must repaint after async status.
+      backgroundThrottling: process.env.OIG_CAPTURE_ONLY !== '1'
     }
   });
   mainWindow = win;
@@ -105,7 +107,16 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
             // ready-to-show only means first paint; gateway:status is async.
             // A bounded DOM readiness check prevents capturing "Checking connection".
             await waitForQaStatusRendered(win.webContents);
-            await new Promise(resolve => setTimeout(resolve, 75));
+            const title = await win.webContents.executeJavaScript(
+              "document.getElementById('connectionTitle')?.textContent?.trim() || ''"
+            );
+            if (!title || title === 'Checking connection') {
+              throw new Error('QA DOM still displays the initial connection placeholder.');
+            }
+            // Hidden windows can retain a pre-status first paint. Request a
+            // fresh frame instead of treating a DOM update as a visible frame.
+            win.webContents.invalidate();
+            await new Promise(resolve => setTimeout(resolve, 200));
           }
           if (!isLiveWindow(win) || win.webContents.isDestroyed()) {
             throw new Error('QA window closed while waiting for status.');
