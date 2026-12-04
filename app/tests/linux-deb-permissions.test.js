@@ -58,11 +58,42 @@ test('Linux DEB hook repairs desktop/icon modes with a compatible fast compresso
     const deb = path.join(dir, 'OpenInternetGateway-2.5.20-amd64.deb');
     const built = run(['--root-owner-group', '-Zgzip', '-z1', '--build', root, deb]);
     assert.equal(built.status, 0, built.stderr);
+    const crypto = require('node:crypto');
+    const beforeSha = crypto.createHash('sha512')
+      .update(fs.readFileSync(deb)).digest('base64');
+    const beforeSize = fs.statSync(deb).size;
+    const appImageSha = Buffer.alloc(64, 0x5a).toString('base64');
+    const updatePath = path.join(dir, 'latest-linux.yml');
+    const appImageName = 'OpenInternetGateway-2.5.20-x86_64.AppImage';
+    fs.writeFileSync(updatePath, [
+      'version: 2.5.20', 'files:',
+      '  - url: ' + appImageName,
+      '    sha512: ' + appImageSha,
+      '    size: 11',
+      '  - url: ' + path.basename(deb),
+      '    sha512: ' + beforeSha,
+      '    size: ' + beforeSize,
+      'path: ' + appImageName, 'sha512: ' + appImageSha,
+      "releaseDate: '2026-12-04T00:00:00.000Z'", ''
+    ].join('\n'));
     const before = run(['--contents', deb]);
     assert.equal(before.status, 0, before.stderr);
     assert.match(before.stdout, /-rw-------[^\n]*OpenInternetGateway\.desktop/);
     const oneClick = await afterAllArtifactBuild({artifactPaths: [deb]});
     assert.equal(oneClick.length, 1, 'Exactly one Linux one-file setup per Debian package');
+    const afterSha = crypto.createHash('sha512')
+      .update(fs.readFileSync(deb)).digest('base64');
+    const afterSize = fs.statSync(deb).size;
+    assert.notEqual(afterSha, beforeSha, 'The repacked package must have different bytes');
+    const updateInfo = fs.readFileSync(updatePath, 'utf8');
+    assert.ok(updateInfo.includes('  - url: ' + path.basename(deb) +
+      '\n    sha512: ' + afterSha + '\n    size: ' + afterSize),
+    'Generated update metadata must describe the final repacked DEB');
+    assert.ok(updateInfo.includes('  - url: ' + appImageName +
+      '\n    sha512: ' + appImageSha + '\n    size: 11'),
+    'Unrelated AppImage update metadata must be preserved');
+    assert.ok(updateInfo.includes('path: ' + appImageName +
+      '\nsha512: ' + appImageSha), 'Legacy AppImage metadata must be preserved');
     const setup = oneClick[0];
     assert.ok(setup.endsWith('-amd64.run'), 'Installer must be a Linux AMD64 .run');
     assert.equal(fs.statSync(setup).mode & 0o111, 0o111, 'Installer must be executable');
@@ -105,6 +136,18 @@ test('Linux DEB hook repairs desktop/icon modes with a compatible fast compresso
     assert.equal(meta.status, 0, meta.stderr);
     assert.match(meta.stdout, /Version: 2\.5\.20/);
     assert.match(meta.stdout, /Architecture: amd64/);
+    // A publisher-signed manifest must never be silently rehashed after
+    // modifying the underlying Debian package; it requires re-signing.
+    const tamperedSha = Buffer.alloc(64, 0x33).toString('base64');
+    const invalidSignedManifest = fs.readFileSync(updatePath, 'utf8')
+      .replace(afterSha, tamperedSha);
+    assert.ok(invalidSignedManifest.includes(tamperedSha));
+    fs.writeFileSync(updatePath, invalidSignedManifest);
+    fs.writeFileSync(updatePath + '.sig', 'synthetic-qa-only', {mode:0o600});
+    await assert.rejects(() => afterAllArtifactBuild({artifactPaths: [deb]}),
+      /Signed Linux update metadata requires publisher re-signing/);
+    assert.equal(fs.readFileSync(updatePath, 'utf8'), invalidSignedManifest,
+      'Refusal must not rewrite signed update metadata');
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }

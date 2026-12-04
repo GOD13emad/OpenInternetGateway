@@ -145,6 +145,69 @@ function buildLinuxOneClick(debPath) {
   }
 }
 
+
+// A DEB is repacked after electron-builder has computed its update metadata.
+// Rehash only the exact DEB entry; leave AppImage metadata byte-for-byte intact.
+// Do not silently invalidate a signed manifest or accept an unexpected schema.
+async function reconcileDebUpdateInfo(debPath) {
+  const updatePath = path.join(path.dirname(debPath), 'latest-linux.yml');
+  if (!fs.existsSync(updatePath)) return;
+  const meta = fs.lstatSync(updatePath);
+  if (!meta.isFile() || meta.isSymbolicLink() || meta.size > 64 * 1024) {
+    throw new Error('Linux update metadata is not a bounded regular file');
+  }
+  const original = fs.readFileSync(updatePath, 'utf8');
+  const filename = path.basename(debPath);
+  const escaped = filename.replace(/\./g, '\\.');
+  const entry = new RegExp('(^  - url: ' + escaped +
+    '\\r?\\n)    sha512: [^\\r\\n]+\\r?\\n    size: [0-9]+', 'gm');
+  const found = [...original.matchAll(entry)];
+  if (found.length === 0) {
+    if (original.includes(filename)) {
+      throw new Error('Unexpected Debian update metadata format');
+    }
+    return; // AppImage-only metadata remains untouched.
+  }
+  if (found.length !== 1) throw new Error('Duplicate Debian update metadata entry');
+  const before = fs.statSync(debPath);
+  const digest = crypto.createHash('sha512');
+  for await (const chunk of fs.createReadStream(debPath)) digest.update(chunk);
+  const after = fs.statSync(debPath);
+  if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+    throw new Error('Debian artifact changed while hashing update metadata');
+  }
+  const sha512 = digest.digest('base64');
+  const newline = original.includes('\r\n') ? '\r\n' : '\n';
+  let corrected = original.replace(entry, (_match, prefix) =>
+    prefix + '    sha512: ' + sha512 + newline + '    size: ' + after.size);
+  const legacyPath = new RegExp('^path: ' + escaped + '$', 'm');
+  if (legacyPath.test(original)) {
+    const legacySha = new RegExp('(^path: ' + escaped +
+      '\\r?\\nsha512: )[^\\r\\n]+', 'm');
+    if (!legacySha.test(original)) {
+      throw new Error('Unexpected legacy Debian update metadata format');
+    }
+    corrected = corrected.replace(legacySha, (_match, prefix) => prefix + sha512);
+  }
+  if (corrected === original) return;
+  if (fs.existsSync(updatePath + '.sig') || /^signature:/m.test(original)) {
+    throw new Error('Signed Linux update metadata requires publisher re-signing');
+  }
+  const temporary = updatePath + '.oig-rehash-' + process.pid;
+  let created = false;
+  try {
+    fs.writeFileSync(temporary, corrected, { flag: 'wx', mode: meta.mode & 0o777 });
+    created = true;
+    fs.renameSync(temporary, updatePath);
+    created = false;
+  } finally {
+    if (created && fs.existsSync(temporary)) fs.unlinkSync(temporary);
+  }
+  if (fs.readFileSync(updatePath, 'utf8') !== corrected) {
+    throw new Error('Final Linux update metadata did not persist correctly');
+  }
+}
+
 module.exports = async function afterAllArtifactBuild(result) {
   if (process.platform !== 'linux') return [];
   const debs = (result.artifactPaths || []).filter(file => /\.deb$/i.test(file));
@@ -152,6 +215,7 @@ module.exports = async function afterAllArtifactBuild(result) {
   for (const deb of debs) {
     fixDebDesktopMode(deb);
     oneClick.push(buildLinuxOneClick(deb));
+    await reconcileDebUpdateInfo(deb);
   }
   return oneClick;
 };
