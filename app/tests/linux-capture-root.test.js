@@ -135,6 +135,7 @@ test('Linux Electron bootstrap sets private browser/session data paths before ac
       if (name === 'electron') return { app: fakeApp };
       if (name === './platform-backend') return class {};
       if (name === './qa-capture-root') return require('../src/main/qa-capture-root');
+      if (name === './qa-capture-ready') return require('../src/main/qa-capture-ready');
       return require(name);
     };
     const run = env => vm.runInNewContext(mainSource, {

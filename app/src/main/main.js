@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const Backend = require('./platform-backend');
 const { requirePrivateQaRoot } = require('./qa-capture-root');
+const { waitForQaStatusRendered } = require('./qa-capture-ready');
 
 let mainWindow;
 let tray;
@@ -95,17 +96,33 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
     traceQaWindow('ready-to-show');
     if (process.env.OIG_CAPTURE_PATH && isLiveWindow(win)) {
       setTimeout(async () => {
+        let captureSucceeded = false;
         try {
-          if (!isLiveWindow(win) || win.webContents.isDestroyed()) return;
+          if (!isLiveWindow(win) || win.webContents.isDestroyed()) {
+            throw new Error('QA window closed before capture.');
+          }
+          if (process.env.OIG_CAPTURE_ONLY === '1') {
+            // ready-to-show only means first paint; gateway:status is async.
+            // A bounded DOM readiness check prevents capturing "Checking connection".
+            await waitForQaStatusRendered(win.webContents);
+            await new Promise(resolve => setTimeout(resolve, 75));
+          }
+          if (!isLiveWindow(win) || win.webContents.isDestroyed()) {
+            throw new Error('QA window closed while waiting for status.');
+          }
           const image = await win.webContents.capturePage();
-          fs.writeFileSync(process.env.OIG_CAPTURE_PATH, image.toPNG());
+          // Never overwrite an earlier QA image (or follow a pre-existing link).
+          fs.writeFileSync(process.env.OIG_CAPTURE_PATH, image.toPNG(), { flag: 'wx' });
+          captureSucceeded = true;
+        } catch (error) {
+          console.error('OIG_QA_CAPTURE_FAILED ' + String(error?.message || error));
         } finally {
           if (process.env.OIG_CAPTURE_ONLY === '1') {
-            // This process has no managed VPN session: after saving the QA
-            // frame, exit unconditionally instead of relying on quit hooks
-            // that may keep hidden Chromium windows/processes alive.
+            // Capture-only never owns a managed VPN; always exit, including
+            // timeouts and write failures. A missing image must NOT be PASS.
             app.isQuitting = true;
-            app.exit(0);
+            if (captureSucceeded) app.exit(0);
+            else app.exit(78);
           }
         }
       }, 350);

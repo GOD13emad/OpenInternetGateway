@@ -135,6 +135,9 @@ function renderStatus(s) {
         : 'Directory authenticity unknown; relay identity unverified');
   setText('factorySource', pool.source ? ('Source: ' + pool.source + ' · ' + sourceTrust)
     : 'Maintains relay profiles; source and relay authenticity are not independently verified.');
+  // Used only as a read-only readiness signal by native capture-only QA.
+  // Set after the first actual backend status has populated all visible fields.
+  document.documentElement.dataset.oigStatusRendered = '1';
 }
 
 function markHealth(iconId, textId, ok, label, caution = false) {
