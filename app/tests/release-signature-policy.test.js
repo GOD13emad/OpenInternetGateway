@@ -46,7 +46,7 @@ test('Windows QA build remains unsigned and separate from tag-only signer secret
     '${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}');
   assert.match(steps[tag].run, /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/);
   assert.match(steps[tag].run, /OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED/);
-  assert.match(steps[tag].run, /npm run dist:win/);
+  assert.match(steps[tag].run, /npm run dist:win -- --config\.forceCodeSigning=true/);
   assert.match(steps[tag].run, /LASTEXITCODE -ne 0/);
   assert.doesNotMatch(steps[tag].run, /Write-Host.*WIN_CSC|echo.*WIN_CSC/);
   assert.equal(steps[verify].if, "startsWith(github.ref, 'refs/tags/v')");
@@ -56,7 +56,14 @@ test('Windows QA build remains unsigned and separate from tag-only signer secret
   assert.match(steps[verify].run, /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/);
   assert.match(steps[verify].run, /verifyReleaseWindowsSignature\.ps1/);
   assert.match(steps[verify].run, /OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER/);
+  assert.match(steps[verify].run, /OIG_RELEASE_EXPECTED_ONE_WINDOWS_APP_EXE/);
+  assert.match(steps[verify].run, /app\/dist\/win-unpacked/);
+  assert.match(steps[verify].run, /Open Internet Gateway\.exe/);
   assert.match(steps[verify].run, /-ExpectedThumbprint \$env:OIG_RELEASE_SIGNER_THUMBPRINT/);
+  assert.equal((steps[verify].run.match(/verifyReleaseWindowsSignature\.ps1/g) || []).length, 2,
+    'both packaged application and NSIS installer require pinned Authenticode validation');
+  assert.match(steps[verify].run, /-InstallerPath \$appExecutables\[0\]\.FullName/);
+  assert.match(steps[verify].run, /-InstallerPath \$installers\[0\]\.FullName/);
 });
 
 test('Native Windows pre-signing authorization requires protected ref and exact tag', {
