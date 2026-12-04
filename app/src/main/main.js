@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const Backend = require('./platform-backend');
 const { requirePrivateQaRoot } = require('./qa-capture-root');
-const { waitForQaStatusRendered } = require('./qa-capture-ready');
+const { waitForQaStatusRendered, waitForFreshQaPaint } = require('./qa-capture-ready');
 
 let mainWindow;
 let tray;
@@ -87,7 +87,8 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
       nodeIntegration: false,
       sandbox: true,
       // Capture-only QA stays hidden but must repaint after async status.
-      backgroundThrottling: process.env.OIG_CAPTURE_ONLY !== '1'
+      backgroundThrottling: process.env.OIG_CAPTURE_ONLY !== '1',
+      offscreen: process.env.OIG_CAPTURE_ONLY === '1'
     }
   });
   mainWindow = win;
@@ -113,15 +114,13 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
             if (!title || title === 'Checking connection') {
               throw new Error('QA DOM still displays the initial connection placeholder.');
             }
-            // Hidden windows can retain a pre-status first paint. Request a
-            // fresh frame instead of treating a DOM update as a visible frame.
-            win.webContents.invalidate();
-            await new Promise(resolve => setTimeout(resolve, 200));
           }
           if (!isLiveWindow(win) || win.webContents.isDestroyed()) {
             throw new Error('QA window closed while waiting for status.');
           }
-          const image = await win.webContents.capturePage();
+          const image = process.env.OIG_CAPTURE_ONLY === '1'
+            ? await waitForFreshQaPaint(win.webContents)
+            : await win.webContents.capturePage();
           // Never overwrite an earlier QA image (or follow a pre-existing link).
           fs.writeFileSync(process.env.OIG_CAPTURE_PATH, image.toPNG(), { flag: 'wx' });
           captureSucceeded = true;

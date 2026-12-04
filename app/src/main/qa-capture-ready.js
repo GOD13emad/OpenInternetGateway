@@ -38,4 +38,40 @@ async function waitForQaStatusRendered(webContents, { timeoutMs = 25000, pollMs 
   }
 }
 
-module.exports = { waitForQaStatusRendered, STATUS_RENDERED_CHECK };
+// The window stays offscreen in capture-only QA. Capture a fresh compositor
+// frame (not the cached first paint of a hidden BrowserWindow).
+function waitForFreshQaPaint(webContents, { timeoutMs = 7000 } = {}) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    return Promise.reject(new Error('QA paint timeout must be a positive integer.'));
+  }
+  if (!webContents || !webContents.isOffscreen || !webContents.isOffscreen() ||
+      webContents.isDestroyed()) {
+    return Promise.reject(new Error('QA paint requires a live offscreen renderer.'));
+  }
+  return new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      webContents.removeListener('paint', onPaint);
+    };
+    const onPaint = (_event, _dirtyRect, image) => {
+      if (!image || (typeof image.isEmpty === 'function' && image.isEmpty())) return;
+      cleanup();
+      resolve(image);
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('QA offscreen renderer did not produce a fresh paint event.'));
+    }, timeoutMs);
+    webContents.on('paint', onPaint);
+    try {
+      if (webContents.isPainting && !webContents.isPainting()) webContents.startPainting();
+      webContents.invalidate();
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
+}
+
+module.exports = { waitForQaStatusRendered, waitForFreshQaPaint, STATUS_RENDERED_CHECK };

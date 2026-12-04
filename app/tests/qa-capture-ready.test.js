@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   waitForQaStatusRendered,
+  waitForFreshQaPaint,
   STATUS_RENDERED_CHECK
 } = require('../src/main/qa-capture-ready');
 
@@ -76,7 +77,10 @@ test('only actual status rendering asserts the DOM marker after all status field
     statusMethod.indexOf("setText('factorySource'"));
   assert.match(main, /await waitForQaStatusRendered\(win\.webContents\)/);
   assert.match(main, /backgroundThrottling: process.env.OIG_CAPTURE_ONLY !== '1'/);
-  assert.match(main, /win\.webContents\.invalidate\(\)/);
+  assert.match(main, /offscreen: process.env.OIG_CAPTURE_ONLY === '1'/);
+  assert.match(main, /await waitForFreshQaPaint\(win\.webContents\)/);
+  assert.match(fs.readFileSync(path.join(root, 'main', 'qa-capture-ready.js'), 'utf8'),
+    /webContents\.invalidate\(\)/);
   assert.match(main, /QA DOM still displays the initial connection placeholder/);
   assert.match(main, /if \(process\.env\.OIG_CAPTURE_ONLY === '1'\)/);
   assert.match(main, /fs\.writeFileSync\(process\.env\.OIG_CAPTURE_PATH, image\.toPNG\(\), \{ flag: 'wx' \}\)/);
@@ -84,4 +88,56 @@ test('only actual status rendering asserts the DOM marker after all status field
   assert.match(main, /process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/);
   // A diagnostic string may mention --no-sandbox; passing the flag is forbidden.
   assert.doesNotMatch(main, /app\.commandLine\.appendSwitch\(['"]no-sandbox/);
+});
+
+test('native QA offscreen capture takes a fresh paint event after status readiness', async () => {
+  const { EventEmitter } = require('node:events');
+  const contents = new EventEmitter();
+  let starts = 0;
+  let invalidates = 0;
+  const frame = { isEmpty: () => false, toPNG: () => Buffer.from('fake frame') };
+  contents.isOffscreen = () => true;
+  contents.isDestroyed = () => false;
+  contents.isPainting = () => false;
+  contents.startPainting = () => { starts++; };
+  contents.invalidate = () => {
+    invalidates++;
+    setImmediate(() => contents.emit('paint', {}, { x: 0, y: 0 }, frame));
+  };
+  assert.equal(await waitForFreshQaPaint(contents, { timeoutMs: 200 }), frame);
+  assert.equal(starts, 1);
+  assert.equal(invalidates, 1);
+  assert.equal(contents.listenerCount('paint'), 0);
+});
+
+test('native offscreen capture fails closed when paint never arrives', async () => {
+  const { EventEmitter } = require('node:events');
+  const contents = new EventEmitter();
+  contents.isOffscreen = () => true;
+  contents.isDestroyed = () => false;
+  contents.isPainting = () => true;
+  contents.invalidate = () => {};
+  await assert.rejects(waitForFreshQaPaint(contents, { timeoutMs: 25 }),
+    /did not produce a fresh paint event/);
+  assert.equal(contents.listenerCount('paint'), 0);
+});
+
+test('native offscreen capture rejects non-offscreen, destroyed, and invalidating failures', async () => {
+  const { EventEmitter } = require('node:events');
+  const normal = new EventEmitter();
+  normal.isOffscreen = () => false;
+  normal.isDestroyed = () => false;
+  await assert.rejects(waitForFreshQaPaint(normal), /requires a live offscreen renderer/);
+  const destroyed = new EventEmitter();
+  destroyed.isOffscreen = () => true;
+  destroyed.isDestroyed = () => true;
+  await assert.rejects(waitForFreshQaPaint(destroyed), /requires a live offscreen renderer/);
+  const broken = new EventEmitter();
+  broken.isOffscreen = () => true;
+  broken.isDestroyed = () => false;
+  broken.isPainting = () => true;
+  broken.invalidate = () => { throw new Error('invalidation failed'); };
+  await assert.rejects(waitForFreshQaPaint(broken), /invalidation failed/);
+  assert.equal(broken.listenerCount('paint'), 0);
+  await assert.rejects(waitForFreshQaPaint(broken, { timeoutMs: 0 }), /positive integer/);
 });
