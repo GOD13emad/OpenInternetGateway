@@ -13,13 +13,26 @@ const signerScript = fs.readFileSync(
 test('Windows QA build remains unsigned and separate from tag-only signer secrets', () => {
   const steps = workflow.jobs.windows.steps;
   const qa = steps.findIndex(step => step.name === 'Build unsigned Windows QA installer');
+  const authorization = steps.findIndex(step =>
+    step.name === 'Require protected and approved release tag before signing');
   const tag = steps.findIndex(step => step.name === 'Build signed Windows release installer');
   const verify = steps.findIndex(step =>
     step.name === 'Require trusted Windows signer for public release tags');
   const upload = steps.findIndex(step =>
     step.with && step.with.name === 'release-windows');
-  assert.ok(qa >= 0 && tag > qa && verify > tag && upload > verify,
-    'build, signer verification and upload must be in safe order');
+  assert.ok(authorization >= 0 && authorization < qa &&
+    tag > qa && verify > tag && upload > verify,
+    'tag protection and approval must be checked before unsigned/signed build paths');
+  assert.equal(steps[authorization].if, "startsWith(github.ref, 'refs/tags/v')");
+  assert.equal(steps[authorization].shell, 'pwsh');
+  assert.equal(steps[authorization].env.OIG_RELEASE_REF_PROTECTED,
+    '${{ github.ref_protected }}');
+  assert.equal(steps[authorization].env.OIG_RELEASE_APPROVED_TAG,
+    '${{ vars.OIG_RELEASE_APPROVED_TAG }}');
+  assert.equal(steps[authorization].env.WIN_CSC_LINK, undefined);
+  assert.match(steps[authorization].run, /OIG_RELEASE_TAG_REF_NOT_PROTECTED/);
+  assert.match(steps[authorization].run, /OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED/);
+  assert.match(steps[authorization].run, /-cne \$env:GITHUB_REF_NAME/);
   assert.equal(steps[qa].if, "${{ !startsWith(github.ref, 'refs/tags/v') }}");
   assert.equal(steps[qa].run, 'npm run dist:win');
   assert.equal(steps[qa].env, undefined, 'QA build must not access signing keys');
@@ -44,6 +57,42 @@ test('Windows QA build remains unsigned and separate from tag-only signer secret
   assert.match(steps[verify].run, /verifyReleaseWindowsSignature\.ps1/);
   assert.match(steps[verify].run, /OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER/);
   assert.match(steps[verify].run, /-ExpectedThumbprint \$env:OIG_RELEASE_SIGNER_THUMBPRINT/);
+});
+
+test('Native Windows pre-signing authorization requires protected ref and exact tag', {
+  skip: process.platform === 'win32'
+}, () => {
+  const script = workflow.jobs.windows.steps.find(step =>
+    step.name === 'Require protected and approved release tag before signing').run;
+  for (const sample of [
+    {protectedRef: 'false', approved: 'v2.5.20', success: false,
+      error: /OIG_RELEASE_TAG_REF_NOT_PROTECTED/},
+    {protectedRef: '', approved: 'v2.5.20', success: false,
+      error: /OIG_RELEASE_TAG_REF_NOT_PROTECTED/},
+    {protectedRef: 'true', approved: '', success: false,
+      error: /OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED/},
+    {protectedRef: 'true', approved: 'v2.5.19', success: false,
+      error: /OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED/},
+    {protectedRef: 'true', approved: 'V2.5.20', success: false,
+      error: /OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED/},
+    {protectedRef: 'true', approved: 'v2.5.20', success: true}
+  ]) {
+    const run = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive',
+      '-Command', script], {
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_REF_NAME: 'v2.5.20',
+        OIG_RELEASE_REF_PROTECTED: sample.protectedRef,
+        OIG_RELEASE_APPROVED_TAG: sample.approved
+      },
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    if (run.error && run.error.code === 'ENOENT') return;
+    assert.equal(run.error, undefined);
+    assert.equal(run.status === 0, sample.success);
+    if (!sample.success) assert.match(run.stdout + run.stderr, sample.error);
+  }
 });
 
 test('Native signing preflight rejects missing credentials and wrong publisher pin before building', {
@@ -88,6 +137,8 @@ test('Publish job requires exact approved tag and successful Windows verificatio
   const approval = job.steps[0];
   assert.equal(approval.name, 'Require authorization for this exact release tag');
   assert.equal(approval.env.OIG_RELEASE_APPROVED_TAG, '${{ vars.OIG_RELEASE_APPROVED_TAG }}');
+  assert.equal(approval.env.OIG_RELEASE_REF_PROTECTED, '${{ github.ref_protected }}');
+  assert.match(approval.run, /OIG_RELEASE_REF_PROTECTED/);
   assert.match(approval.run, /OIG_RELEASE_APPROVED_TAG/);
   assert.match(approval.run, /GITHUB_REF_NAME/);
   const publisher = job.steps.findIndex(step =>
@@ -99,13 +150,15 @@ test('Tag-specific approval actually rejects missing and wrong-tag authorization
   skip: process.platform === 'win32'
 }, () => {
   const approval = workflow.jobs.publish.steps[0].run;
-  for (const [approved, shouldPass] of [
-    ['', false], ['v2.5.19', false], ['v2.5.20', true]
+  for (const [approved, protectedRef, shouldPass] of [
+    ['', 'true', false], ['v2.5.19', 'true', false],
+    ['v2.5.20', 'false', false], ['v2.5.20', 'true', true]
   ]) {
     const run = spawnSync('bash', ['-e', '-c', approval], {
       env: {
         PATH: process.env.PATH,
         GITHUB_REF_NAME: 'v2.5.20',
+        OIG_RELEASE_REF_PROTECTED: protectedRef,
         OIG_RELEASE_APPROVED_TAG: approved
       },
       encoding: 'utf8',

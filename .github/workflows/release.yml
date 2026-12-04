@@ -53,6 +53,20 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Require protected and approved release tag before signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          OIG_RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          OIG_RELEASE_APPROVED_TAG: ${{ vars.OIG_RELEASE_APPROVED_TAG }}
+        run: |
+          if ($env:OIG_RELEASE_REF_PROTECTED -cne 'true') {
+            throw 'OIG_RELEASE_TAG_REF_NOT_PROTECTED'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:OIG_RELEASE_APPROVED_TAG) -or
+              $env:OIG_RELEASE_APPROVED_TAG -cne $env:GITHUB_REF_NAME) {
+            throw 'OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED'
+          }
       - uses: actions/download-artifact@v8
         with:
           name: release-seed
@@ -156,8 +170,13 @@ jobs:
     steps:
       - name: Require authorization for this exact release tag
         env:
+          OIG_RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
           OIG_RELEASE_APPROVED_TAG: ${{ vars.OIG_RELEASE_APPROVED_TAG }}
         run: |
+          if [ "$OIG_RELEASE_REF_PROTECTED" != 'true' ]; then
+            echo "::error::Release tag lacks an active protection ruleset"
+            exit 1
+          fi
           if [ -z "$OIG_RELEASE_APPROVED_TAG" ] || [ "$OIG_RELEASE_APPROVED_TAG" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Release authorization missing or for another tag"
             exit 1
