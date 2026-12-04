@@ -75,8 +75,28 @@ jobs:
       - name: Seed verified Electron checksums
         working-directory: app
         run: node tools/prepareElectronChecksumCache.js
-      - working-directory: app
+      - name: Build unsigned Windows QA installer
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        working-directory: app
         run: npm run dist:win
+      - name: Build signed Windows release installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: app
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.OIG_WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.OIG_WIN_CSC_KEY_PASSWORD }}
+          OIG_RELEASE_SIGNER_THUMBPRINT: ${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}
+        run: |
+          if ($env:OIG_RELEASE_SIGNER_THUMBPRINT -notmatch '^[A-Fa-f0-9]{40}$') {
+            throw 'OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -or
+              [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)) {
+            throw 'OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED'
+          }
+          npm run dist:win
+          if ($LASTEXITCODE -ne 0) { throw 'OIG_RELEASE_WINDOWS_SIGNED_BUILD_FAILED' }
       - name: Require trusted Windows signer for public release tags
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh

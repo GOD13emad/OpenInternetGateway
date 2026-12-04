@@ -10,24 +10,73 @@ const workflow = yaml.load(fs.readFileSync(
 const signerScript = fs.readFileSync(
   path.join(__dirname, '../tools/verifyReleaseWindowsSignature.ps1'), 'utf8');
 
-test('Tag release requires a verified Windows publisher before uploading the installer', () => {
-  const windows = workflow.jobs.windows;
-  const steps = windows.steps;
-  const built = steps.findIndex(step => step.run === 'npm run dist:win');
-  const signer = steps.findIndex(step =>
+test('Windows QA build remains unsigned and separate from tag-only signer secrets', () => {
+  const steps = workflow.jobs.windows.steps;
+  const qa = steps.findIndex(step => step.name === 'Build unsigned Windows QA installer');
+  const tag = steps.findIndex(step => step.name === 'Build signed Windows release installer');
+  const verify = steps.findIndex(step =>
     step.name === 'Require trusted Windows signer for public release tags');
   const upload = steps.findIndex(step =>
     step.with && step.with.name === 'release-windows');
-  assert.ok(built >= 0 && signer > built && upload > signer,
-    'signature validation must precede hosted artifact upload');
-  assert.equal(steps[signer].if, "startsWith(github.ref, 'refs/tags/v')");
-  assert.equal(steps[signer].shell, 'pwsh');
-  assert.equal(steps[signer].env.OIG_RELEASE_SIGNER_THUMBPRINT,
+  assert.ok(qa >= 0 && tag > qa && verify > tag && upload > verify,
+    'build, signer verification and upload must be in safe order');
+  assert.equal(steps[qa].if, "${{ !startsWith(github.ref, 'refs/tags/v') }}");
+  assert.equal(steps[qa].run, 'npm run dist:win');
+  assert.equal(steps[qa].env, undefined, 'QA build must not access signing keys');
+  assert.equal(steps[tag].if, "startsWith(github.ref, 'refs/tags/v')");
+  assert.equal(steps[tag].shell, 'pwsh');
+  assert.equal(steps[tag].env.WIN_CSC_LINK,
+    '${{ secrets.OIG_WIN_CSC_LINK }}');
+  assert.equal(steps[tag].env.WIN_CSC_KEY_PASSWORD,
+    '${{ secrets.OIG_WIN_CSC_KEY_PASSWORD }}');
+  assert.equal(steps[tag].env.OIG_RELEASE_SIGNER_THUMBPRINT,
     '${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}');
-  assert.match(steps[signer].run, /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/);
-  assert.match(steps[signer].run, /verifyReleaseWindowsSignature\.ps1/);
-  assert.match(steps[signer].run, /OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER/);
-  assert.match(steps[signer].run, /-ExpectedThumbprint \$env:OIG_RELEASE_SIGNER_THUMBPRINT/);
+  assert.match(steps[tag].run, /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/);
+  assert.match(steps[tag].run, /OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED/);
+  assert.match(steps[tag].run, /npm run dist:win/);
+  assert.match(steps[tag].run, /LASTEXITCODE -ne 0/);
+  assert.doesNotMatch(steps[tag].run, /Write-Host.*WIN_CSC|echo.*WIN_CSC/);
+  assert.equal(steps[verify].if, "startsWith(github.ref, 'refs/tags/v')");
+  assert.equal(steps[verify].shell, 'pwsh');
+  assert.equal(steps[verify].env.OIG_RELEASE_SIGNER_THUMBPRINT,
+    '${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}');
+  assert.match(steps[verify].run, /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/);
+  assert.match(steps[verify].run, /verifyReleaseWindowsSignature\.ps1/);
+  assert.match(steps[verify].run, /OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER/);
+  assert.match(steps[verify].run, /-ExpectedThumbprint \$env:OIG_RELEASE_SIGNER_THUMBPRINT/);
+});
+
+test('Native signing preflight rejects missing credentials and wrong publisher pin before building', {
+  skip: process.platform === 'win32'
+}, () => {
+  const signed = workflow.jobs.windows.steps.find(step =>
+    step.name === 'Build signed Windows release installer');
+  const pin = 'A'.repeat(40);
+  const cases = [
+    {link: '', password: '', pin, expected: /OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED/},
+    {link: 'dummy', password: '', pin, expected: /OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED/},
+    {link: '', password: 'dummy', pin, expected: /OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED/},
+    {link: 'dummy', password: 'dummy', pin: '', expected: /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/},
+    {link: 'dummy', password: 'dummy', pin: 'invalid',
+      expected: /OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED/}
+  ];
+  for (const sample of cases) {
+    const run = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive',
+      '-Command', signed.run], {
+      env: {
+        PATH: process.env.PATH,
+        WIN_CSC_LINK: sample.link,
+        WIN_CSC_KEY_PASSWORD: sample.password,
+        OIG_RELEASE_SIGNER_THUMBPRINT: sample.pin
+      },
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    if (run.error && run.error.code === 'ENOENT') return;
+    assert.equal(run.error, undefined);
+    assert.notEqual(run.status, 0, 'unconfigured release must reject before any build');
+    assert.match(run.stderr + run.stdout, sample.expected);
+  }
 });
 
 test('Publish job requires exact approved tag and successful Windows verification', () => {
