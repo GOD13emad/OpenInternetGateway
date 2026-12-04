@@ -77,6 +77,20 @@ jobs:
         run: node tools/prepareElectronChecksumCache.js
       - working-directory: app
         run: npm run dist:win
+      - name: Require trusted Windows signer for public release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          OIG_RELEASE_SIGNER_THUMBPRINT: ${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath 'app/dist' -File -Filter 'OpenInternetGateway-Setup-*.exe')
+          if ($matches.Count -ne 1) { throw 'OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER' }
+          if ($env:OIG_RELEASE_SIGNER_THUMBPRINT -notmatch '^[A-Fa-f0-9]{40}$') {
+            throw 'OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED'
+          }
+          & ./app/tools/verifyReleaseWindowsSignature.ps1 `
+            -InstallerPath $matches[0].FullName `
+            -ExpectedThumbprint $env:OIG_RELEASE_SIGNER_THUMBPRINT
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows
@@ -120,6 +134,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require authorization for this exact release tag
+        env:
+          OIG_RELEASE_APPROVED_TAG: ${{ vars.OIG_RELEASE_APPROVED_TAG }}
+        run: |
+          if [ -z "$OIG_RELEASE_APPROVED_TAG" ] || [ "$OIG_RELEASE_APPROVED_TAG" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Release authorization missing or for another tag"
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
