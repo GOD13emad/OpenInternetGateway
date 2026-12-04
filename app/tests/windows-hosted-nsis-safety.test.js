@@ -36,5 +36,5 @@ test('stable Windows capture-only exits without autostart registration or tray',
     assert.doesNotMatch(capture, /app\.quit\(\)/);
   }
   assert.match(main, /app\.isPackaged && process\.env\.OIG_CAPTURE_ONLY !== '1'/);
-  assert.match(main, /process\.platform !== 'win32' \|\| process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/);
+  assert.match(main, /process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/);
 });

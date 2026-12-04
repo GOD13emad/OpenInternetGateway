@@ -175,7 +175,15 @@ class Backend {
       }
       this.backendRoot = fs.existsSync(path.join(installed, 'OpenInternetGateway.ps1')) ? installed : resource;
     } else {
-      const stable = path.join(os.homedir(), '.local', 'share', 'OpenInternetGateway');
+      const captureOnly = process.env.OIG_CAPTURE_ONLY === '1';
+      // Load QA-only validation only when explicitly capturing, preserving
+      // synthetic legacy backend tests and normal platform startup.
+      const captureRoot = captureOnly
+        ? require('./qa-capture-root').requirePrivateQaRoot(process.env.OIG_CAPTURE_ROOT)
+        : '';
+      const stable = captureOnly
+        ? path.join(captureRoot, 'backend-linux')
+        : path.join(os.homedir(), '.local', 'share', 'OpenInternetGateway');
       const packagedLinux = path.join(this.resourcesPath, 'backend', 'linux');
       const packagedCommon = path.join(this.resourcesPath, 'backend', 'common');
       const resourceLinux = fs.existsSync(packagedLinux) ? packagedLinux : path.join(this.appPath, 'backend', 'linux');
@@ -207,7 +215,7 @@ class Backend {
       const systemDesktop = '/usr/share/applications/OpenInternetGateway.desktop';
       const userDesktop = path.join(os.homedir(), '.local', 'share', 'applications', 'OpenInternetGateway.desktop');
       try {
-        if (fs.existsSync(systemDesktop) && fs.existsSync(userDesktop)) {
+        if (!captureOnly && fs.existsSync(systemDesktop) && fs.existsSync(userDesktop)) {
           const current = fs.readFileSync(userDesktop, 'utf8');
           const legacyOig = /Name=Open Internet Gateway/.test(current)
             && /Exec=.*(?:open-internet-gateway|OpenInternetGateway)/i.test(current);

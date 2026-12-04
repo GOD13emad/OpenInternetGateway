@@ -1610,7 +1610,7 @@ test('Windows packaged capture QA is fail-closed and never writes the real insta
     const entry=fs.readFileSync(path.join(root,'src/main/main.js'),'utf8');
     assert.match(entry,/app\.isPackaged && process\.env\.OIG_CAPTURE_ONLY !== '1'/,
       "QA must not register the user's Windows login autostart");
-    assert.match(entry,/process\.platform !== 'win32' \|\| process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/,
+    assert.match(entry,/process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/,
       'QA must not create a notification icon in the real Windows tray');
     const frame=entry.slice(entry.indexOf("win.once('ready-to-show'"),
       entry.indexOf("win.on('close'"));

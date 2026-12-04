@@ -3,6 +3,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const Backend = require('./platform-backend');
+const { requirePrivateQaRoot } = require('./qa-capture-root');
 
 let mainWindow;
 let tray;
@@ -14,6 +15,31 @@ let quitInProgress = false;
 let allowQuit = false;
 const startInBackground = process.argv.includes('--background');
 const quitRequestedAtLaunch = process.argv.includes('--quit');
+
+// Linux screenshot QA must never share the installed app's browser profile,
+// backend, desktop override or live single-instance lock.
+if (process.platform === 'linux' && process.env.OIG_CAPTURE_ONLY === '1') {
+  const captureRoot = requirePrivateQaRoot(process.env.OIG_CAPTURE_ROOT);
+  const imagePath = String(process.env.OIG_CAPTURE_PATH || '');
+  if (!path.isAbsolute(imagePath) ||
+      path.dirname(path.resolve(imagePath)) !== captureRoot) {
+    throw new Error('Linux capture-only QA requires OIG_CAPTURE_PATH inside the private root.');
+  }
+  try {
+    fs.lstatSync(imagePath);
+    throw new Error('Linux capture-only QA must not overwrite an existing screenshot.');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  for (const [name, subdir] of [
+    ['userData', 'electron-user-data'],
+    ['sessionData', 'electron-session-data']
+  ]) {
+    const target = path.join(captureRoot, subdir);
+    fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+    app.setPath(name, target);
+  }
+}
 
 const launchIntent = quitRequestedAtLaunch ? 'quit' : 'show';
 const gotSingleInstanceLock = app.requestSingleInstanceLock({ intent: launchIntent });
@@ -383,7 +409,7 @@ app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
     registerIpc();
     createWindow();
     // A passive Windows QA capture must not register a host notification icon.
-    if (process.platform !== 'win32' || process.env.OIG_CAPTURE_ONLY !== '1') createTray();
+    if (process.env.OIG_CAPTURE_ONLY !== '1') createTray();
 
     // The NSIS per-user installer launches the app after installation.
     // On that INTERACTIVE first run, prepare only missing Windows VPN
