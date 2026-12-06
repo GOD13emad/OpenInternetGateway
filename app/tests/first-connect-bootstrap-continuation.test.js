@@ -36,3 +36,29 @@ test('Windows first-Connect CI scope permits only the new DCO convergence QA fix
  assert.match(wf,/UNEXPECTED_PRODUCT_SCOPE/,'foreign changes must remain refused');
  assert.doesNotMatch(matched[1],/'app\/tests\/\*'/,'must not widen to wildcard test paths');
 });
+
+test('Windows first-Connect admits reviewed capture/signing files but refuses unrelated paths',()=>{
+ const wf=fs.readFileSync(path.join(__dirname,'../../.github/workflows/hosted-first-connect-acceptance.yml'),'utf8');
+ const trigger=wf.split('permissions:')[0];
+ const match=wf.match(/\$allowed=@\(\$required\+@\((.*?)\)\)/s);
+ assert.ok(match,'fixed explicit scope allowlist required');
+ const allowed=[...match[1].matchAll(/'([^']+)'/g)].map(x=>x[1]);
+ const reviewed=[
+  'app/src/main/qa-capture-ready.js',
+  'app/src/main/qa-capture-root.js',
+  'app/tests/linux-capture-root.test.js',
+  'app/tests/qa-capture-ready.test.js',
+  'app/tests/release-signature-policy.test.js',
+  'app/tests/windows-hosted-nsis-safety.test.js',
+  'app/tools/verifyReleaseWindowsSignature.ps1'
+ ];
+ for(const file of reviewed){
+  assert.equal(allowed.filter(x=>x===file).length,1,'must admit exact reviewed path '+file);
+  assert.equal(trigger.split("'"+file+"'").length-1,1,'must trigger for reviewed path '+file);
+ }
+ const foreign=['app/tests/unreviewed-fixture.test.js','app/src/main/unreviewed.js','app/tools/unsigned-helper.ps1'];
+ for(const file of foreign) assert.equal(allowed.includes(file),false,'foreign path remains denied');
+ assert.ok(allowed.every(file=>!file.includes('*')),'no wildcard allowed');
+ assert.match(wf,/\$unexpected=@\(\$actual\|Where-Object \{\$_ -notin \$allowed\}\)/);
+ assert.match(wf,/if\(\$unexpected.Count\)\{throw \('UNEXPECTED_PRODUCT_SCOPE:/);
+});
