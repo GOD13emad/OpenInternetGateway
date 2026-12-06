@@ -51,8 +51,34 @@ jobs:
   windows:
     needs: seed
     runs-on: windows-latest
+    outputs:
+      release_mode: ${{ steps.release_authorization.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
+      - name: Require protected and approved release tag before building
+        id: release_authorization
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          OIG_RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          OIG_RELEASE_APPROVED_TAG: ${{ vars.OIG_RELEASE_APPROVED_TAG }}
+          OIG_RELEASE_UNSIGNED_APPROVED_TAG: ${{ vars.OIG_RELEASE_UNSIGNED_APPROVED_TAG }}
+        run: |
+          if ($env:OIG_RELEASE_REF_PROTECTED -cne 'true') {
+            throw 'OIG_RELEASE_TAG_REF_NOT_PROTECTED'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:OIG_RELEASE_APPROVED_TAG) -or
+              $env:OIG_RELEASE_APPROVED_TAG -cne $env:GITHUB_REF_NAME) {
+            throw 'OIG_RELEASE_TAG_NOT_EXACTLY_APPROVED'
+          }
+          $mode = 'signed'
+          if (-not [string]::IsNullOrEmpty($env:OIG_RELEASE_UNSIGNED_APPROVED_TAG)) {
+            if ($env:OIG_RELEASE_UNSIGNED_APPROVED_TAG -cne $env:GITHUB_REF_NAME) {
+              throw 'OIG_RELEASE_UNSIGNED_TAG_NOT_EXACTLY_APPROVED'
+            }
+            $mode = 'unsigned'
+          }
+          "mode=$mode" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
       - uses: actions/download-artifact@v8
         with:
           name: release-seed
@@ -72,8 +98,80 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - working-directory: app
         run: npm ci
-      - working-directory: app
+      - name: Seed verified Electron checksums
+        working-directory: app
+        run: node tools/prepareElectronChecksumCache.js
+      - name: Build unsigned Windows QA installer
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        working-directory: app
         run: npm run dist:win
+      - name: Build signed Windows release installer
+        if: steps.release_authorization.outputs.mode == 'signed'
+        working-directory: app
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.OIG_WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.OIG_WIN_CSC_KEY_PASSWORD }}
+          OIG_RELEASE_SIGNER_THUMBPRINT: ${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}
+        run: |
+          if ($env:OIG_RELEASE_SIGNER_THUMBPRINT -notmatch '^[A-Fa-f0-9]{40}$') {
+            throw 'OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -or
+              [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)) {
+            throw 'OIG_RELEASE_WINDOWS_SIGNING_CREDENTIALS_UNCONFIGURED'
+          }
+          npm run dist:win -- --config.forceCodeSigning=true
+          if ($LASTEXITCODE -ne 0) { throw 'OIG_RELEASE_WINDOWS_SIGNED_BUILD_FAILED' }
+      - name: Require trusted Windows signer for public release tags
+        if: steps.release_authorization.outputs.mode == 'signed'
+        shell: pwsh
+        env:
+          OIG_RELEASE_SIGNER_THUMBPRINT: ${{ vars.OIG_RELEASE_SIGNER_THUMBPRINT }}
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath 'app/dist' -File -Filter 'OpenInternetGateway-Setup-*.exe')
+          if ($installers.Count -ne 1) { throw 'OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER' }
+          $appExecutables = @(Get-ChildItem -LiteralPath 'app/dist/win-unpacked' -File -Filter 'Open Internet Gateway.exe')
+          if ($appExecutables.Count -ne 1) { throw 'OIG_RELEASE_EXPECTED_ONE_WINDOWS_APP_EXE' }
+          if ($env:OIG_RELEASE_SIGNER_THUMBPRINT -notmatch '^[A-Fa-f0-9]{40}$') {
+            throw 'OIG_RELEASE_SIGNER_THUMBPRINT_NOT_CONFIGURED'
+          }
+          & ./app/tools/verifyReleaseWindowsSignature.ps1 `
+            -InstallerPath $appExecutables[0].FullName `
+            -ExpectedThumbprint $env:OIG_RELEASE_SIGNER_THUMBPRINT
+          & ./app/tools/verifyReleaseWindowsSignature.ps1 `
+            -InstallerPath $installers[0].FullName `
+            -ExpectedThumbprint $env:OIG_RELEASE_SIGNER_THUMBPRINT
+      - name: Build explicitly approved unsigned Windows release installer
+        if: steps.release_authorization.outputs.mode == 'unsigned'
+        working-directory: app
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm run dist:win
+          if ($LASTEXITCODE -ne 0) { throw 'OIG_RELEASE_WINDOWS_UNSIGNED_BUILD_FAILED' }
+      - name: Verify explicitly approved unsigned Windows release files
+        if: steps.release_authorization.outputs.mode == 'unsigned'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath 'app/dist' -File -Filter 'OpenInternetGateway-Setup-*.exe')
+          if ($installers.Count -ne 1) { throw 'OIG_RELEASE_EXPECTED_ONE_WINDOWS_INSTALLER' }
+          $appExecutables = @(Get-ChildItem -LiteralPath 'app/dist/win-unpacked' -File -Filter 'Open Internet Gateway.exe')
+          if ($appExecutables.Count -ne 1) { throw 'OIG_RELEASE_EXPECTED_ONE_WINDOWS_APP_EXE' }
+          foreach ($file in @($appExecutables[0], $installers[0])) {
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              throw 'OIG_RELEASE_UNSIGNED_REQUIRES_REGULAR_EXE'
+            }
+            $before = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if (-not $signature -or [string] $signature.Status -cne 'NotSigned') {
+              throw 'OIG_RELEASE_UNSIGNED_EXPECTED_NOT_SIGNED'
+            }
+            $after = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            if ($before -cne $after) { throw 'OIG_RELEASE_UNSIGNED_FILE_CHANGED' }
+            Write-Output ("OIG_WINDOWS_RELEASE_UNSIGNED_SHA256=" + $after)
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows
@@ -96,6 +194,9 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - working-directory: app
         run: npm ci
+      - name: Seed verified Electron checksums
+        working-directory: app
+        run: node tools/prepareElectronChecksumCache.js
       - working-directory: app
         run: npm run dist:linux
       - uses: actions/upload-artifact@v7
@@ -104,6 +205,7 @@ jobs:
           path: |
             app/dist/OpenInternetGateway-*.AppImage
             app/dist/OpenInternetGateway-*.deb
+            app/dist/OpenInternetGateway-*.run
           if-no-files-found: error
 
   publish:
@@ -113,6 +215,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require authorization for this exact release tag
+        env:
+          OIG_RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          OIG_RELEASE_APPROVED_TAG: ${{ vars.OIG_RELEASE_APPROVED_TAG }}
+          OIG_RELEASE_UNSIGNED_APPROVED_TAG: ${{ vars.OIG_RELEASE_UNSIGNED_APPROVED_TAG }}
+          OIG_RELEASE_WINDOWS_MODE: ${{ needs.windows.outputs.release_mode }}
+        run: |
+          if [ "$OIG_RELEASE_REF_PROTECTED" != 'true' ]; then
+            echo "::error::Release tag lacks an active protection ruleset"
+            exit 1
+          fi
+          if [ -z "$OIG_RELEASE_APPROVED_TAG" ] || [ "$OIG_RELEASE_APPROVED_TAG" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Release authorization missing or for another tag"
+            exit 1
+          fi
+          expected_mode=signed
+          if [ -n "$OIG_RELEASE_UNSIGNED_APPROVED_TAG" ]; then
+            if [ "$OIG_RELEASE_UNSIGNED_APPROVED_TAG" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::Unsigned release authorization is for another tag"
+              exit 1
+            fi
+            expected_mode=unsigned
+          fi
+          if [ "$OIG_RELEASE_WINDOWS_MODE" != "$expected_mode" ]; then
+            echo "::error::Windows build mode does not match release authorization"
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -130,9 +259,15 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          OIG_RELEASE_WINDOWS_MODE: ${{ needs.windows.outputs.release_mode }}
         run: |
+          notes=()
+          if [ "$OIG_RELEASE_WINDOWS_MODE" = unsigned ]; then
+            notes=(--notes 'Windows installer and application are unsigned (no trusted publisher Authenticode signature). Windows SmartScreen or organizational policy may warn or block installation. Verify the SHA256SUMS.txt digest from this official GitHub release. Do not disable system security controls.')
+          fi
           gh release create "$GITHUB_REF_NAME" release/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "OpenInternetGateway $GITHUB_REF_NAME" \
+            "${notes[@]}" \
             --generate-notes

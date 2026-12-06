@@ -50,9 +50,18 @@ app/evidence-*.json
 # Keep only distributable app tooling
 app/tools/*
 !app/tools/validate.js
+!app/tools/checkBuildPaths.js
 !app/tools/afterPack.js
 !app/tools/afterAllArtifactBuild.js
 !app/tools/prepareWindowsPwsh.js
+!app/tools/prepareElectronChecksumCache.js
+!app/tools/electron-SHASUMS256-44.10.2.txt
+!app/tools/qaWindowsInstalledTray.ps1
+!app/tools/qaWindowsHostedUpdateApply.ps1
+!app/tools/verifyReleaseWindowsSignature.ps1
+!app/tools/qaLinuxHostedWindowLifecycle.sh
+!app/tools/qaLinuxOfflineDebLayout.sh
+!app/tools/prepareHostedUbuntuApt.sh
 
 # Electron archives and local build helpers
 app/electron-v*.zip
