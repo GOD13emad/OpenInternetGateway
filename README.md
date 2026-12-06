@@ -343,7 +343,7 @@ See [SECURITY.md](SECURITY.md).
 
 Every published release includes `SHA256SUMS.txt`. The in-app updater verifies the selected release asset against both GitHub's published digest and `SHA256SUMS.txt`, re-hashes the downloaded bytes, then applies the user-space update and restarts the dashboard.
 
-No publicly trusted Authenticode signing credential is configured for v2.5.16, so Windows users installing manually should verify the published checksum. The in-app updater verifies GitHub digest + `SHA256SUMS.txt` + the downloaded bytes before applying an update.
+Public Windows releases use signed builds by default. A release may use explicitly approved unsigned mode only for the exact protected release tag (`OIG_RELEASE_APPROVED_TAG` and `OIG_RELEASE_UNSIGNED_APPROVED_TAG` must match that tag). The unsigned application and installer must both report `NotSigned`; signed releases still require the trusted pinned publisher. Unsigned releases are identified in the release notes: Windows SmartScreen or organizational policy may warn or block installation. Do not disable system security controls. Verify the published checksum against the official GitHub release. The in-app updater verifies GitHub digest + `SHA256SUMS.txt` + the downloaded bytes before applying an update. These hashes establish integrity relative to GitHub's published metadata, not trusted publisher identity.
 
 ## Scope
 

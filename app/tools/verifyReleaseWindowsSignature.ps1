@@ -1,4 +1,4 @@
-# Tag-only Windows release gate. QA builds may remain unsigned; public releases may not.
+# Trusted publisher verification for the signed Windows release path only.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
