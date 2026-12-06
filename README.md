@@ -187,6 +187,8 @@ Linux:
 npm run dist:linux
 ```
 
+The supported build scripts reject literal braces in the project, working, temporary, home, standard output and selected cache paths (including resolved directory aliases). This is a build-time precaution for the legacy glob dependency, not a vulnerability fix or a guarantee for arbitrary custom builder options. Use a brace-free build workspace.
+
 Generated relay profiles, local runtime state, machine evidence, dependencies, and release outputs are intentionally excluded from Git. A source build must generate/seed its local relay pool before packaging.
 
 

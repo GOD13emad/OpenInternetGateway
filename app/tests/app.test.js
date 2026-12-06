@@ -1824,3 +1824,48 @@ test('Windows routes are journaled before the first /1 mutation and all abnormal
   assert.match(candidate,/\$handoverCommitted=\$false\s*try\s*\{\s*\$shadow=Add-PhysicalShadows/);
   assert.match(candidate,/\$handoverCommitted=\$true\s*return \$h\s*\}\s*finally\s*\{\s*if\(-not \$handoverCommitted\)\{Stop-Connector\}/);
 });
+
+
+test('supported build commands reject brace-containing literal paths before packaging', () => {
+  const os=require('node:os');
+  const cp=require('node:child_process');
+  const {checkBuildPaths}=require('../tools/checkBuildPaths');
+  const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+  for (const name of ['dist','dist:win','dist:linux']) {
+    assert.match(pkg.scripts[name], /^node tools\/checkBuildPaths\.js && /, name);
+  }
+  const wf=fs.readFileSync(path.join(root,'../.github/workflows/hosted-first-connect-acceptance.yml'),'utf8');
+  const scope=wf.match(/\$allowed=@\(\$required\+@\((.*?)\)\)/s);
+  assert.ok(scope);
+  assert.equal(scope[1].split("'app/tools/checkBuildPaths.js'").length-1,1);
+  assert.equal(wf.split('permissions:')[0].split("'app/tools/checkBuildPaths.js'").length-1,1);
+  const ignore=fs.readFileSync(path.join(root,'../.gitignore'),'utf8');
+  assert.match(ignore,/^!app\/tools\/checkBuildPaths\.js$/m);
+  const fixture=fs.mkdtempSync(path.join(os.tmpdir(),'oig-build-path-test-'));
+  try {
+    const plain=path.join(fixture,'plain');
+    const brace=path.join(fixture,'literal{7,8}');
+    const alias=path.join(fixture,'alias');
+    fs.mkdirSync(plain);
+    fs.mkdirSync(brace);
+    fs.symlinkSync(brace,alias,process.platform==='win32'?'junction':'dir');
+    assert.doesNotThrow(()=>checkBuildPaths({root:plain,cwd:plain,temp:plain}));
+    for (const args of [
+      {root:brace,cwd:plain,temp:plain},
+      {root:plain,cwd:brace,temp:plain},
+      {root:plain,cwd:plain,temp:brace},
+      {root:alias,cwd:plain,temp:plain},
+      {root:plain,cwd:plain,temp:plain,home:brace},
+      {root:plain,cwd:plain,temp:plain,env:{ELECTRON_CACHE:alias}},
+      {root:plain,cwd:plain,temp:plain,env:{ELECTRON_BUILDER_CACHE:path.join(alias,'missing')}}
+    ]) {
+      assert.throws(()=>checkBuildPaths(args),/OIG_BUILD_PATH_BRACES_REFUSED/);
+    }
+    fs.symlinkSync(brace,path.join(plain,'dist'),process.platform==='win32'?'junction':'dir');
+    assert.throws(()=>checkBuildPaths({root:plain,cwd:plain,temp:plain}),/OIG_BUILD_PATH_BRACES_REFUSED/);
+    const child=cp.spawnSync(process.execPath,[path.join(root,'tools/checkBuildPaths.js')],{cwd:brace,encoding:'utf8'});
+    assert.equal(child.status,1);
+    assert.match(child.stderr,/OIG_BUILD_PATH_BRACES_REFUSED/);
+    assert.doesNotMatch(child.stderr,/literal\{7,8\}/,'do not log local paths');
+  } finally { fs.rmSync(fixture,{recursive:true,force:true}); }
+});

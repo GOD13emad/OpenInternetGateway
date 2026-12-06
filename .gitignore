@@ -50,6 +50,7 @@ app/evidence-*.json
 # Keep only distributable app tooling
 app/tools/*
 !app/tools/validate.js
+!app/tools/checkBuildPaths.js
 !app/tools/afterPack.js
 !app/tools/afterAllArtifactBuild.js
 !app/tools/prepareWindowsPwsh.js
