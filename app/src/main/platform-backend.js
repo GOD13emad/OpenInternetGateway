@@ -147,13 +147,13 @@ class Backend {
         throw new Error('Windows capture-only QA requires an isolated absolute OIG_CAPTURE_ROOT.');
       }
       const installed = captureOnly
-        ? path.join(captureRoot, 'backend-windows')
+        ? require('./qa-capture-root').createFreshPrivateQaChild(captureRoot, 'backend-windows')
         : path.join(process.env.LOCALAPPDATA || os.homedir(), 'OpenInternetGateway');
       const packaged = path.join(this.resourcesPath, 'backend', 'windows');
       const development = path.join(this.appPath, 'backend', 'windows');
       const resource = fs.existsSync(packaged) ? packaged : development;
       if (fs.existsSync(resource)) {
-        fs.mkdirSync(installed, { recursive: true });
+        if (!captureOnly) fs.mkdirSync(installed, { recursive: true });
         // Upgrade executable control code on every app release while preserving machine-specific runtime/state/evidence.
         for (const file of ['OpenInternetGateway.ps1','OpenInternetGateway-Menu.ps1','Install.ps1','README.md']) {
           const src = path.join(resource, file);
@@ -173,22 +173,22 @@ class Backend {
           fs.copyFileSync(seedMirror, installedMirror);
         }
       }
+      if (captureOnly && !fs.existsSync(path.join(installed, 'OpenInternetGateway.ps1'))) {
+        throw new Error('Windows capture-only QA requires an isolated copied backend.');
+      }
       this.backendRoot = fs.existsSync(path.join(installed, 'OpenInternetGateway.ps1')) ? installed : resource;
     } else {
       const captureOnly = process.env.OIG_CAPTURE_ONLY === '1';
       // Load QA-only validation only when explicitly capturing, preserving
       // synthetic legacy backend tests and normal platform startup.
-      const captureRoot = captureOnly
-        ? require('./qa-capture-root').requirePrivateQaRoot(process.env.OIG_CAPTURE_ROOT)
-        : '';
       const stable = captureOnly
-        ? path.join(captureRoot, 'backend-linux')
+        ? require('./qa-capture-root').createFreshPrivateQaChild(process.env.OIG_CAPTURE_ROOT, 'backend-linux')
         : path.join(os.homedir(), '.local', 'share', 'OpenInternetGateway');
       const packagedLinux = path.join(this.resourcesPath, 'backend', 'linux');
       const packagedCommon = path.join(this.resourcesPath, 'backend', 'common');
       const resourceLinux = fs.existsSync(packagedLinux) ? packagedLinux : path.join(this.appPath, 'backend', 'linux');
       const resourceCommon = fs.existsSync(packagedCommon) ? packagedCommon : path.join(this.appPath, 'common');
-      fs.mkdirSync(stable, { recursive: true });
+      if (!captureOnly) fs.mkdirSync(stable, { recursive: true });
       if (fs.existsSync(resourceLinux)) copyDir(resourceLinux, path.join(stable, 'linux'));
       const stableIndex = path.join(stable, 'common', 'runtime', 'udp-cache', 'index.json');
       if (!fs.existsSync(stableIndex) && fs.existsSync(resourceCommon)) {

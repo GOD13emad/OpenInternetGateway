@@ -11,6 +11,10 @@ function requireSafePath(value, label) {
   if (typeof value !== 'string' || !value) fail('OIG_BUILD_PATH_INVALID');
   const rejectBraces = p => { if (/[{}]/.test(p)) fail('OIG_BUILD_PATH_BRACES_REFUSED'); };
   rejectBraces(value);
+  // Reject ambiguous traversal before lexical normalization can hide a native
+  // symlink/junction parent. Standard supported paths do not need this form.
+  const components = process.platform === 'win32' ? value.split(/[\\/]/u) : value.split('/');
+  if (components.includes('..')) fail('OIG_BUILD_PATH_NONCANONICAL_REFUSED');
   let current = path.resolve(value);
   rejectBraces(current);
   // A directory such as dist may not exist yet. Resolve its nearest existing

@@ -3,7 +3,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const Backend = require('./platform-backend');
-const { requirePrivateQaRoot } = require('./qa-capture-root');
+const { requirePrivateQaRoot, createFreshPrivateQaChild } = require('./qa-capture-root');
 const { waitForQaStatusRendered, waitForFreshQaPaint } = require('./qa-capture-ready');
 
 let mainWindow;
@@ -16,28 +16,36 @@ let quitInProgress = false;
 let allowQuit = false;
 const startInBackground = process.argv.includes('--background');
 const quitRequestedAtLaunch = process.argv.includes('--quit');
+// Freeze the destination before any capture-only pathname admission or callback.
+const capturePath = process.env.OIG_CAPTURE_PATH;
 
-// Linux screenshot QA must never share the installed app's browser profile,
+// Screenshot QA must never share the installed app's browser profile,
 // backend, desktop override or live single-instance lock.
-if (process.platform === 'linux' && process.env.OIG_CAPTURE_ONLY === '1') {
+if ((process.platform === 'linux' || process.platform === 'win32') && process.env.OIG_CAPTURE_ONLY === '1') {
   const captureRoot = requirePrivateQaRoot(process.env.OIG_CAPTURE_ROOT);
-  const imagePath = String(process.env.OIG_CAPTURE_PATH || '');
-  if (!path.isAbsolute(imagePath) ||
-      path.dirname(path.resolve(imagePath)) !== captureRoot) {
-    throw new Error('Linux capture-only QA requires OIG_CAPTURE_PATH inside the private root.');
+  const imagePath = String(capturePath || '');
+  if (!path.isAbsolute(imagePath) || path.resolve(imagePath) !== imagePath ||
+      path.dirname(imagePath) !== captureRoot) {
+    throw new Error('Capture-only QA requires OIG_CAPTURE_PATH inside the private root.');
+  }
+  const imageName = path.basename(imagePath);
+  if (process.platform === 'win32' && (
+      /[<>:"/\\|?*\x00-\x1f]/u.test(imageName) || /[. ]$/u.test(imageName) ||
+      /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(imageName))) {
+    throw new Error('Windows capture-only QA requires an ordinary screenshot filename.');
   }
   try {
     fs.lstatSync(imagePath);
-    throw new Error('Linux capture-only QA must not overwrite an existing screenshot.');
+    throw new Error('Capture-only QA must not overwrite an existing screenshot.');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  for (const [name, subdir] of [
-    ['userData', 'electron-user-data'],
-    ['sessionData', 'electron-session-data']
-  ]) {
-    const target = path.join(captureRoot, subdir);
-    fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  const privatePaths = [
+    ['userData', createFreshPrivateQaChild(captureRoot, 'electron-user-data')],
+    ['sessionData', createFreshPrivateQaChild(captureRoot, 'electron-session-data')]
+  ];
+  // Both allocations must succeed before configuring either Electron path.
+  for (const [name, target] of privatePaths) {
     app.setPath(name, target);
   }
 }
@@ -97,7 +105,7 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
   win.once('ready-to-show', () => {
     if (showWhenReady && !app.isQuitting && isLiveWindow(win)) win.show();
     traceQaWindow('ready-to-show');
-    if (process.env.OIG_CAPTURE_PATH && isLiveWindow(win)) {
+    if (capturePath && isLiveWindow(win)) {
       setTimeout(async () => {
         let captureSucceeded = false;
         try {
@@ -122,7 +130,7 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
             ? await waitForFreshQaPaint(win.webContents)
             : await win.webContents.capturePage();
           // Never overwrite an earlier QA image (or follow a pre-existing link).
-          fs.writeFileSync(process.env.OIG_CAPTURE_PATH, image.toPNG(), { flag: 'wx' });
+          fs.writeFileSync(capturePath, image.toPNG(), { flag: 'wx' });
           captureSucceeded = true;
         } catch (error) {
           console.error('OIG_QA_CAPTURE_FAILED ' + String(error?.message || error));

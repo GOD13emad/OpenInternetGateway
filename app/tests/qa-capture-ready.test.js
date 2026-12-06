@@ -83,7 +83,7 @@ test('only actual status rendering asserts the DOM marker after all status field
     /webContents\.invalidate\(\)/);
   assert.match(main, /QA DOM still displays the initial connection placeholder/);
   assert.match(main, /if \(process\.env\.OIG_CAPTURE_ONLY === '1'\)/);
-  assert.match(main, /fs\.writeFileSync\(process\.env\.OIG_CAPTURE_PATH, image\.toPNG\(\), \{ flag: 'wx' \}\)/);
+  assert.match(main, /fs\.writeFileSync\(capturePath, image\.toPNG\(\), \{ flag: 'wx' \}\)/);
   assert.match(main, /if \(captureSucceeded\) app\.exit\(0\);\s*else app\.exit\(78\);/);
   assert.match(main, /process\.env\.OIG_CAPTURE_ONLY !== '1'\) createTray\(\)/);
   // A diagnostic string may mention --no-sandbox; passing the flag is forbidden.

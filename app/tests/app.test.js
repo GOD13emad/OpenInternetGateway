@@ -1599,7 +1599,8 @@ test('Windows packaged capture QA is fail-closed and never writes the real insta
     await assert.rejects(makeBackend().initialize(),/isolated absolute OIG_CAPTURE_ROOT/);
     process.env.OIG_CAPTURE_ROOT='relative-scratch';
     await assert.rejects(makeBackend().initialize(),/isolated absolute OIG_CAPTURE_ROOT/);
-    const privateRoot=path.join(tmp,'capture-only-qa');
+    const privateRoot=path.join(fs.realpathSync.native(tmp),'capture-only-qa');
+    fs.mkdirSync(privateRoot,{mode:0o700});
     process.env.OIG_CAPTURE_ROOT=privateRoot;
     const b=makeBackend();
     await b.initialize();
@@ -1614,10 +1615,10 @@ test('Windows packaged capture QA is fail-closed and never writes the real insta
       'QA must not create a notification icon in the real Windows tray');
     const frame=entry.slice(entry.indexOf("win.once('ready-to-show'"),
       entry.indexOf("win.on('close'"));
-    assert.ok(frame.indexOf('fs.writeFileSync(process.env.OIG_CAPTURE_PATH') >= 0,
+    assert.ok(frame.indexOf('fs.writeFileSync(capturePath') >= 0,
       'Capture frame must be stored before quitting');
     assert.ok(frame.indexOf('app.exit(0)') >
-      frame.indexOf('fs.writeFileSync(process.env.OIG_CAPTURE_PATH'),
+      frame.indexOf('fs.writeFileSync(capturePath'),
       'Capture must exit the Electron process unconditionally after writing the frame');
   } finally {
     for(const name of vars){

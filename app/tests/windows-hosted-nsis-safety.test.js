@@ -26,7 +26,7 @@ test('stable Windows capture-only exits without autostart registration or tray',
   // by fixed-length slicing of the captured callback.
   for (const lineEnding of ['\n', '\r\n']) {
     const source = main.replace(/\r?\n/g, lineEnding);
-    const captureStart = source.indexOf('fs.writeFileSync(process.env.OIG_CAPTURE_PATH');
+    const captureStart = source.indexOf('fs.writeFileSync(capturePath');
     const captureEnd = source.indexOf("win.on('close'", captureStart);
     assert.ok(captureStart >= 0 && captureEnd > captureStart,
       'The capture callback must precede the window close handler');
