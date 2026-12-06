@@ -10,8 +10,10 @@ function normalizeLinuxPayload(root) {
       continue;
     }
     if (entry.isFile()) {
-      const mode = fs.statSync(full).mode & 0o7777;
-      fs.chmodSync(full, mode | 0o044);
+      const mode = fs.statSync(full).mode;
+      // Do not inherit group/world writes or special bits from the build host.
+      // Only the explicitly handled Chromium helper below may be setuid.
+      fs.chmodSync(full, (mode & 0o111) !== 0 ? 0o755 : 0o644);
     }
   }
 }
@@ -24,8 +26,9 @@ module.exports = async function afterPack(context) {
   // product name but force only the Linux package install directory to a no-space name.
   context.packager.appInfo.sanitizedProductName = 'open-internet-gateway';
 
-  // electron-builder can inherit a restrictive umask into /opt payload directories.
-  // Keep application directories traversable by normal desktop users.
+  // Build hosts can supply either restrictive or permissive source modes.
+  // Make root-owned packaged files readable/executable as appropriate, never
+  // group/world writable, independently of the source checkout umask.
   normalizeLinuxPayload(context.appOutDir);
 
   const mainExe = path.join(context.appOutDir, 'open-internet-gateway');

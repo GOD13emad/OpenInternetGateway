@@ -152,3 +152,49 @@ test('Linux DEB hook repairs desktop/icon modes with a compatible fast compresso
     fs.rmSync(dir, {recursive: true, force: true});
   }
 });
+
+
+test('Linux packaging normalizes permissive and restrictive source modes before root-owned installation', {
+  skip: process.platform !== 'linux'
+}, async () => {
+  const afterPack = require('../tools/afterPack');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oig-afterpack-mode-fixture-'));
+  const appOutDir = path.join(root, 'linux-unpacked');
+  const backend = path.join(appOutDir, 'resources/backend/linux');
+  const mode = p => fs.statSync(p).mode & 0o7777;
+  const fixture = (p, permissions) => {
+    fs.writeFileSync(p, 'synthetic-mode-fixture');
+    fs.chmodSync(p, permissions);
+    assert.equal(mode(p), permissions, 'Fixture must retain requested source mode');
+  };
+  try {
+    fs.mkdirSync(backend, {recursive: true, mode: 0o700});
+    fs.chmodSync(backend, 0o777);
+    const groupWritable = path.join(backend, 'killswitch_bootstrap.py');
+    const restrictive = path.join(backend, 'operator_full_device.py');
+    const worldWritableExec = path.join(backend, 'fixture-executable');
+    const unexpectedSetid = path.join(backend, 'fixture-setid');
+    fixture(groupWritable, 0o664);
+    fixture(restrictive, 0o600);
+    fixture(worldWritableExec, 0o777);
+    fixture(unexpectedSetid, 0o4755);
+    for (const name of ['open-internet-gateway', 'chrome_crashpad_handler', 'chrome-sandbox']) {
+      fixture(path.join(appOutDir, name), 0o700);
+    }
+    const external = path.join(root, 'external-decoy');
+    fixture(external, 0o600);
+    fs.symlinkSync(external, path.join(backend, 'external-link'));
+    await afterPack({electronPlatformName: 'linux', appOutDir, packager: {appInfo: {}}});
+    assert.equal(mode(groupWritable), 0o644, 'group-writable source must never enter a root-owned package');
+    assert.equal(mode(restrictive), 0o644);
+    assert.equal(mode(worldWritableExec), 0o755);
+    assert.equal(mode(unexpectedSetid), 0o755, 'only the explicit Chromium helper may retain setuid');
+    assert.equal(mode(backend), 0o755);
+    assert.equal(mode(path.join(appOutDir, 'chrome-sandbox')), 0o4755);
+    assert.equal(mode(path.join(appOutDir, 'AppRun')), 0o755);
+    assert.equal(mode(external), 0o600, 'must not chmod through an external symlink');
+    assert.ok(fs.lstatSync(path.join(backend, 'external-link')).isSymbolicLink());
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
