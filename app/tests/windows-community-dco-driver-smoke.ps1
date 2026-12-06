@@ -100,7 +100,7 @@ $fullIpv4Receipt=Join-Path $env:RUNNER_TEMP 'oig-dco-fullroute-ipv4.json'
 $networkRestored=$false;$servicesRestored=$false;$driverStoreRestored=$false;$failure=''
 $vendorMsiDownloadAttempts=0
 try {
- $vendorMsiDownloadAttempts=Invoke-PinnedVendorMsiDownload -Destination $msi -ExpectedSHA256 $expectedMsi -ExpectedBytes 5906432
+ $vendorMsiDownloadAttempts=Invoke-PinnedVendorMsiDownload -ScratchRoot $work -Destination $msi -ExpectedSHA256 $expectedMsi -ExpectedBytes 5906432
  $installAttempted=$true
  Run-Msi '/i' $msi
  $installed=$true

@@ -12,7 +12,13 @@ test('DCO official MSI download retries only in bounded private QA with immutabl
     'windows-community-dco-vendor-msi-download.ps1'), 'utf8');
   const offline = fs.readFileSync(path.join(tests,
     'windows-community-dco-vendor-msi-download-offline.ps1'), 'utf8');
-  assert.match(script, /Invoke-PinnedVendorMsiDownload -Destination \$msi -ExpectedSHA256 \$expectedMsi -ExpectedBytes 5906432/);
+  assert.match(script, /Invoke-PinnedVendorMsiDownload -ScratchRoot \$work -Destination \$msi -ExpectedSHA256 \$expectedMsi -ExpectedBytes 5906432/);
+  assert.match(helper, /PINNED_VENDOR_MSI_DESTINATION_OUTSIDE_SCRATCH/);
+  assert.match(helper, /PINNED_VENDOR_MSI_DESTINATION_EXISTS/);
+  assert.match(helper, /PINNED_VENDOR_MSI_REPARSE_ROOT_REFUSED/);
+  assert.match(helper, /FileMode\]::CreateNew/);
+  assert.match(offline, /EXTERNAL_DECOY_MODIFIED/);
+  assert.match(offline, /EXHAUSTED_DOWNLOAD_LEFT_PARTIAL_FILE/);
   assert.match(script, /vendorMsiDownloadAttempts=\$vendorMsiDownloadAttempts/);
   assert.match(helper, /https:\/\/build\.openvpn\.net\/downloads\/releases\/OpenVPN-2\.7\.9-I001-amd64\.msi/);
   assert.match(helper, /-MaximumRedirection 0/);
