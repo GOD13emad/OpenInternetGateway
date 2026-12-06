@@ -21,7 +21,7 @@ test('Windows status resolves route guard from deployed backendRoot/scripts, not
 test('Windows packaged-backend copy puts route guard at the status import path', {
   skip: process.platform !== 'win32'
 }, async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oig-status-guard-install-'));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'oig-status-guard-install-')));
   const previousCapture = process.env.OIG_CAPTURE_ONLY;
   const previousRoot = process.env.OIG_CAPTURE_ROOT;
   try {

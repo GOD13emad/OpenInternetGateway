@@ -22,7 +22,9 @@ if(Test-Path -LiteralPath $target){throw 'Existing installed app; no overwrite p
 # Use the immutable, already published public stable installer as a real prior-version
 # fixture. This must never run on an owner workstation; guard above is mandatory.
 if([string]::IsNullOrWhiteSpace($env:GH_TOKEN)){throw 'Hosted GitHub release token is missing.'}
-New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+$scratch=[string](& node -e "process.stdout.write(require('node:fs').realpathSync.native(process.argv[1]))" $scratch)
+if($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($scratch)){throw 'Cannot canonicalize updater scratch.'}
 $oldSetup=Join-Path $scratch ('OpenInternetGateway-Setup-'+$priorVersion+'.exe')
 & gh release download ('v'+$priorVersion) --repo GOD13emad/OpenInternetGateway --pattern ('OpenInternetGateway-Setup-'+$priorVersion+'.exe') --dir $scratch
 if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $oldSetup -PathType Leaf)){throw 'Pinned published stable installer unavailable.'}

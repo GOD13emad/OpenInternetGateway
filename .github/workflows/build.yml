@@ -91,8 +91,11 @@ jobs:
           # Capture-only redirects backend state and suppresses tray/autostart;
           # it does not activate, disconnect or install any VPN.
           $captureRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
+          if (Test-Path -LiteralPath $captureRoot) { throw 'Preexisting installed GUI scratch.' }
+          New-Item -ItemType Directory -Path $captureRoot -ErrorAction Stop | Out-Null
+          $captureRoot = [string](& node -e "process.stdout.write(require('node:fs').realpathSync.native(process.argv[1]))" $captureRoot)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($captureRoot)) { throw 'Cannot canonicalize installed GUI scratch.' }
           $frame = Join-Path $captureRoot 'dashboard.png'
-          New-Item -ItemType Directory -Path $captureRoot -Force | Out-Null
           $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
           $startInfo.FileName = Join-Path $installDir 'Open Internet Gateway.exe'
           $startInfo.Arguments = '--background'
