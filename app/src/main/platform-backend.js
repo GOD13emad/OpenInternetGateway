@@ -5,6 +5,54 @@ const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
 
+// From the reviewed PowerShell 7.5.4 win-x64 archive (archive SHA-256 is
+// separately pinned by prepareWindowsPwsh.js). Never trust a marker alone.
+const PINNED_PWSH_EXE_SHA256 = 'a7ad362b22e0e289772cccf78c7af3b99e32f3084e675392e4a9ffddf380bf05';
+
+function sameNativePath(actual, requested) {
+  const a = path.normalize(actual), b = path.normalize(requested);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function statIdentityEqual(a,b) {
+  return a.dev===b.dev && a.ino===b.ino && a.size===b.size
+    && a.nlink===b.nlink && a.mtimeMs===b.mtimeMs && a.ctimeMs===b.ctimeMs;
+}
+// This is an admission check, not an atomic open-by-handle spawn guarantee.
+// Refuse symlink/junction ancestors, replacement during the read and an
+// executable whose bytes differ from the separately verified build payload.
+function verifiedWindowsPowerShellExecutable(candidate) {
+  try {
+    if(typeof candidate!=='string' || !path.isAbsolute(candidate))return false;
+    const exe=path.resolve(candidate);
+    if(!sameNativePath(exe,candidate) || path.basename(exe).toLowerCase()!=='pwsh.exe')return false;
+    for(let current=exe;;){
+      const stat=fs.lstatSync(current);
+      if(stat.isSymbolicLink())return false;
+      if(current===exe ? (!stat.isFile() || stat.nlink!==1 || stat.size<=0 ||
+        stat.size>16*1024*1024) : !stat.isDirectory())return false;
+      if(!sameNativePath(fs.realpathSync.native(current),current))return false;
+      const parent=path.dirname(current);
+      if(parent===current)break;
+      current=parent;
+    }
+    const before=fs.lstatSync(exe);
+    const fd=fs.openSync(exe,'r');
+    let after;
+    const hash=crypto.createHash('sha256');
+    try {
+      if(!statIdentityEqual(before,fs.fstatSync(fd)))return false;
+      const block=Buffer.allocUnsafe(64*1024);
+      for(let read=0;(read=fs.readSync(fd,block,0,block.length,null))>0;)
+        hash.update(block.subarray(0,read));
+      after=fs.fstatSync(fd);
+    } finally { fs.closeSync(fd); }
+    return statIdentityEqual(before,after)
+      && statIdentityEqual(after,fs.lstatSync(exe))
+      && sameNativePath(fs.realpathSync.native(exe),exe)
+      && hash.digest('hex')===PINNED_PWSH_EXE_SHA256;
+  } catch { return false; }
+}
+
 const WINDOWS_OPENVPN_CONNECT = Object.freeze({
   version: '3.9.0.5008',
   fileName: 'openvpn-connect-3.9.0.5008_signed.msi',
@@ -43,12 +91,25 @@ function run(file, args, options = {}) {
 }
 
 function copyDir(src, dst) {
+  const root=fs.lstatSync(src);
+  if(!root.isDirectory() || root.isSymbolicLink()
+    || !sameNativePath(fs.realpathSync.native(src),path.resolve(src)))
+    throw new Error('Untrusted PowerShell helper runtime directory');
   fs.mkdirSync(dst, { recursive: true });
   for (const item of fs.readdirSync(src, { withFileTypes: true })) {
     const from = path.join(src, item.name);
     const to = path.join(dst, item.name);
+    if (item.isSymbolicLink()) throw new Error('Linked PowerShell helper entry denied');
     if (item.isDirectory()) copyDir(from, to);
-    else fs.copyFileSync(from, to);
+    else if (item.isFile()) {
+      const st=fs.lstatSync(from);
+      if(!st.isFile() || st.isSymbolicLink() || st.nlink!==1
+        || !sameNativePath(fs.realpathSync.native(from),path.resolve(from)))
+        throw new Error('Untrusted PowerShell helper file');
+      fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
+      if(!statIdentityEqual(st,fs.lstatSync(from)))
+        throw new Error('PowerShell helper source changed during copy');
+    } else throw new Error('Nonregular PowerShell helper entry denied');
   }
 }
 
@@ -206,16 +267,24 @@ class Backend {
     };
   }
 
+  _verifiedPwshExecutable(candidate) {
+    return verifiedWindowsPowerShellExecutable(candidate);
+  }
+
   _windowsPwshPath() {
     if (this.platform !== 'win32') return '';
-    const candidates = [];
-    // Only app-controlled, packaged or prepared developer runtimes may run
-    // PowerShell helpers. Environment-provided ProgramFiles/PATH paths can be
-    // redirected and must not become a privileged executable authority.
-    if (this.resourcesPath) candidates.push(path.join(this.resourcesPath, 'pwsh', 'pwsh.exe'));
-    if (this.appPath) candidates.push(path.join(this.appPath, 'vendor', 'pwsh', 'pwsh.exe'));
-    // PATH can include user-writable directories; never resolve a privileged helper from it.
-    return candidates.find(candidate => { try { return fs.existsSync(candidate); } catch { return false; } }) || '';
+    // A packaged build must never fall back to a possibly writable source
+    // checkout when its bundled executable is missing/modified.
+    const bundled = this.resourcesPath
+      ? path.join(this.resourcesPath, 'pwsh', 'pwsh.exe') : '';
+    if (bundled && this._verifiedPwshExecutable(bundled)) return bundled;
+    // Development uses the separately pinned, prepared vendor payload.
+    // In a packaged process this fallback is disabled even if appPath exists.
+    if (this.appPath && (!this.resourcesPath || process.defaultApp === true)) {
+      const vendor=path.join(this.appPath, 'vendor', 'pwsh', 'pwsh.exe');
+      if(this._verifiedPwshExecutable(vendor))return vendor;
+    }
+    return '';
   }
 
   _requireWindowsPwsh() {
@@ -1244,7 +1313,8 @@ try {
         fs.rmSync(helperRuntime, { recursive: true, force: true });
         copyDir(bundledPwshRoot, helperRuntime);
         updatePwsh = path.join(helperRuntime, 'pwsh.exe');
-        if (!fs.existsSync(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime is incomplete.');
+        if (!this._verifiedPwshExecutable(updatePwsh))
+          throw new Error('Copied Windows update PowerShell runtime failed executable identity verification.');
       }
       const pwshArgs = [
         '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',helper,
