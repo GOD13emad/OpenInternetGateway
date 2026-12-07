@@ -108,7 +108,7 @@ function copyDir(src, dst, replaceAppOwned = false) {
   for (const item of fs.readdirSync(canonicalSrc, { withFileTypes: true })) {
     const from = path.join(canonicalSrc, item.name);
     const to = path.join(canonicalDst, item.name);
-    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(dst)))
+    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(canonicalDst)))
       throw new Error('Backend copy destination escaped its directory');
     if (item.isSymbolicLink()) throw new Error('Linked PowerShell helper entry denied');
     if (item.isDirectory()) copyDir(from, to, replaceAppOwned);
