@@ -242,3 +242,52 @@ test('updater binary cannot be staged under release asset directory', () => {
   assert.doesNotMatch(backend,/helperRuntime\s*=\s*path\.join\(updateDir,\s*'pwsh-helper'\)/);
   assert.match(backend,/OIG_UPDATER_EXISTING_MARKER_MISMATCH/);
 });
+
+
+test('backend initialization is repeatable without following an installed script junction', async () => {
+  // Isolated fixture: the Windows app-data environment is temporarily replaced
+  // only inside this Node test process. No real owner installation is touched.
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-reinit-qa-'));
+  const previous=process.env.LOCALAPPDATA;
+  const root=path.join(temp,'local');
+  const packaged=path.join(temp,'resources');
+  const scripts=path.join(packaged,'backend','windows','scripts');
+  const source=path.join(scripts,'Repeatable-Test.ps1');
+  process.env.LOCALAPPDATA=root;
+  try {
+    fs.mkdirSync(scripts,{recursive:true});
+    fs.writeFileSync(source,'Write-Output VERSION_ONE');
+    const backend=new Backend({
+      version:'test',resourcesPath:packaged,appPath:packaged,
+      userData:temp,tempRoot:temp,emit:()=>{}
+    });
+    backend.platform='win32';
+    await backend.initialize();
+    const installed=path.join(root,'OpenInternetGateway','scripts');
+    const target=path.join(installed,'Repeatable-Test.ps1');
+    assert.equal(fs.readFileSync(target,'utf8'),'Write-Output VERSION_ONE');
+    fs.writeFileSync(source,'Write-Output VERSION_TWO');
+    await backend.initialize();
+    assert.equal(fs.readFileSync(target,'utf8'),'Write-Output VERSION_TWO');
+    assert.deepEqual(fs.readdirSync(installed).sort(),['Repeatable-Test.ps1'],
+      'atomic replacement should not strand a second staged file');
+
+    const parked=path.join(root,'OpenInternetGateway','scripts-parked');
+    const outside=path.join(temp,'unrelated-data');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside,'keep'),'KEEP_ORIGINAL');
+    fs.renameSync(installed,parked);
+    fs.symlinkSync(outside,installed,process.platform==='win32'?'junction':'dir');
+    fs.writeFileSync(source,'Write-Output VERSION_THREE');
+    await assert.rejects(backend.initialize(),/Linked backend destination directory denied/);
+    assert.equal(fs.readFileSync(path.join(outside,'keep'),'utf8'),'KEEP_ORIGINAL');
+    assert.equal(fs.existsSync(path.join(outside,'Repeatable-Test.ps1')),false,
+      'linked destination must not receive application scripts');
+    fs.unlinkSync(installed); // remove only the fixture's link
+    fs.renameSync(parked,installed);
+  } finally {
+    if(previous===undefined)delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA=previous;
+    fs.rmSync(temp,{recursive:true,force:true});
+  }
+});
