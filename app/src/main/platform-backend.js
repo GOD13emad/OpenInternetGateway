@@ -90,25 +90,49 @@ function run(file, args, options = {}) {
   });
 }
 
-function copyDir(src, dst) {
+function copyDir(src, dst, replaceAppOwned = false) {
   const root=fs.lstatSync(src);
   if(!root.isDirectory() || root.isSymbolicLink()
     || !sameNativePath(fs.realpathSync.native(src),path.resolve(src)))
     throw new Error('Untrusted PowerShell helper runtime directory');
   fs.mkdirSync(dst, { recursive: true });
+  const destination=fs.lstatSync(dst);
+  if(!destination.isDirectory() || destination.isSymbolicLink()
+    || !sameNativePath(fs.realpathSync.native(dst),path.resolve(dst)))
+    throw new Error('Linked backend destination directory denied');
   for (const item of fs.readdirSync(src, { withFileTypes: true })) {
     const from = path.join(src, item.name);
     const to = path.join(dst, item.name);
+    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(dst)))
+      throw new Error('Backend copy destination escaped its directory');
     if (item.isSymbolicLink()) throw new Error('Linked PowerShell helper entry denied');
-    if (item.isDirectory()) copyDir(from, to);
+    if (item.isDirectory()) copyDir(from, to, replaceAppOwned);
     else if (item.isFile()) {
       const st=fs.lstatSync(from);
       if(!st.isFile() || st.isSymbolicLink() || st.nlink!==1
         || !sameNativePath(fs.realpathSync.native(from),path.resolve(from)))
         throw new Error('Untrusted PowerShell helper file');
-      fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
-      if(!statIdentityEqual(st,fs.lstatSync(from)))
-        throw new Error('PowerShell helper source changed during copy');
+      if(replaceAppOwned) {
+        // Existing app-managed scripts need to be updated on every launch.
+        // Never follow a target link, and atomically replace via a new file.
+        let prior;
+        try{prior=fs.lstatSync(to);}catch(error){if(error.code!=='ENOENT')throw error;}
+        if(prior && (!prior.isFile() || prior.isSymbolicLink() || prior.nlink!==1
+          || !sameNativePath(fs.realpathSync.native(to),path.resolve(to))))
+          throw new Error('Linked or nonregular backend target denied');
+        const staged=path.join(dst,'.oig-stage-'+crypto.randomBytes(12).toString('hex'));
+        try{
+          fs.copyFileSync(from,staged,fs.constants.COPYFILE_EXCL);
+          if(!statIdentityEqual(st,fs.lstatSync(from)))
+            throw new Error('Backend copy source changed during staging');
+          fs.renameSync(staged,to);
+        } finally {try{fs.unlinkSync(staged);}catch(error){if(error.code!=='ENOENT')throw error;}}
+      } else {
+        // Newly copied updater runtimes remain exclusive; no replacing files.
+        fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
+        if(!statIdentityEqual(st,fs.lstatSync(from)))
+          throw new Error('PowerShell helper source changed during copy');
+      }
     } else throw new Error('Nonregular PowerShell helper entry denied');
   }
 }
@@ -191,11 +215,11 @@ class Backend {
           if (fs.existsSync(src)) fs.copyFileSync(src, path.join(installed, file));
         }
         const scriptsSrc = path.join(resource, 'scripts');
-        if (fs.existsSync(scriptsSrc)) copyDir(scriptsSrc, path.join(installed, 'scripts'));
+        if (fs.existsSync(scriptsSrc)) copyDir(scriptsSrc, path.join(installed, 'scripts'), true);
         const installedIndex = path.join(installed, 'runtime', 'udp-cache', 'index.json');
         if (!fs.existsSync(installedIndex)) {
           const seedRuntime = path.join(resource, 'runtime', 'udp-cache');
-          if (fs.existsSync(seedRuntime)) copyDir(seedRuntime, path.join(installed, 'runtime', 'udp-cache'));
+          if (fs.existsSync(seedRuntime)) copyDir(seedRuntime, path.join(installed, 'runtime', 'udp-cache'), true);
         }
         const installedMirror = path.join(installed, 'evidence', 'vpngate-mirror-api.csv');
         const seedMirror = path.join(resource, 'evidence', 'vpngate-mirror-api.csv');
@@ -212,10 +236,10 @@ class Backend {
       const resourceLinux = fs.existsSync(packagedLinux) ? packagedLinux : path.join(this.appPath, 'backend', 'linux');
       const resourceCommon = fs.existsSync(packagedCommon) ? packagedCommon : path.join(this.appPath, 'common');
       fs.mkdirSync(stable, { recursive: true });
-      if (fs.existsSync(resourceLinux)) copyDir(resourceLinux, path.join(stable, 'linux'));
+      if (fs.existsSync(resourceLinux)) copyDir(resourceLinux, path.join(stable, 'linux'), true);
       const stableIndex = path.join(stable, 'common', 'runtime', 'udp-cache', 'index.json');
       if (!fs.existsSync(stableIndex) && fs.existsSync(resourceCommon)) {
-        copyDir(resourceCommon, path.join(stable, 'common'));
+        copyDir(resourceCommon, path.join(stable, 'common'), true);
       } else if (fs.existsSync(resourceCommon)) {
         const shippedMirror = path.join(resourceCommon, 'evidence', 'vpngate-mirror-api.csv');
         const stableMirror = path.join(stable, 'common', 'evidence', 'vpngate-mirror-api.csv');
