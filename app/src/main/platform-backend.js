@@ -335,7 +335,14 @@ class Backend {
       "$msi='" + escapedMsi + "'",
       "$msiArgs='/i \"' + $msi + '\" /passive /norestart'",
       "try {",
-      "  $p=Start-Process -FilePath 'msiexec.exe' -Verb RunAs -Wait -PassThru -ArgumentList $msiArgs",
+      // Only a native OS-owned Windows Installer may receive elevation.
+      // PATH and ambient SystemRoot must not choose an executable.
+      "  $system=[Environment]::GetFolderPath([Environment+SpecialFolder]::System)",
+      "  if(-not [string]::Equals([IO.Path]::GetFullPath($system),'C:\\Windows\\System32',[StringComparison]::OrdinalIgnoreCase)){throw 'OIG_SYSTEM_EXEC_ROOT_MISMATCH'}",
+      "  $msiexec='C:\\Windows\\System32\\msiexec.exe'",
+      "  if(-not [IO.File]::Exists($msiexec)){throw 'OIG_SYSTEM_MSIEXEC_UNAVAILABLE'}",
+      "  if(([IO.File]::GetAttributes($msiexec) -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'OIG_SYSTEM_MSIEXEC_REPARSE_DENIED'}",
+      "  $p=Start-Process -FilePath $msiexec -Verb RunAs -Wait -PassThru -ArgumentList $msiArgs",
       "  exit $p.ExitCode",
       "} catch { Write-Error $_.Exception.Message; exit 1223 }"
     ].join(';');
