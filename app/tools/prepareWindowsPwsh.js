@@ -8,6 +8,7 @@ const { spawnSync } = require('child_process');
 const VERSION = '7.5.4';
 const PWSH_URL = `https://github.com/PowerShell/PowerShell/releases/download/v${VERSION}/PowerShell-${VERSION}-win-x64.zip`;
 const SHA256 = 'b40d192ae95ba6ccc4cc362ff4e1b18ca6fb5055bebbcd3920684e12701fa8f6';
+const PWSH_EXE_SHA256 = 'a7ad362b22e0e289772cccf78c7af3b99e32f3084e675392e4a9ffddf380bf05';
 const appRoot = path.resolve(__dirname, '..');
 const target = path.join(appRoot, 'vendor', 'pwsh');
 const marker = path.join(target, '.oig-pwsh.json');
@@ -55,7 +56,9 @@ async function main() {
   if (process.platform !== 'win32') throw new Error('Windows PowerShell payload preparation must run on Windows.');
   try {
     const current = JSON.parse(fs.readFileSync(marker, 'utf8'));
-    if (current.version === VERSION && current.sha256 === SHA256 && fs.existsSync(path.join(target, 'pwsh.exe'))) {
+    if (current.version === VERSION && current.sha256 === SHA256
+        && fs.existsSync(path.join(target, 'pwsh.exe'))
+        && sha256(path.join(target, 'pwsh.exe')) === PWSH_EXE_SHA256) {
       console.log(`Bundled PowerShell ${VERSION} already prepared.`);
       return;
     }
@@ -73,7 +76,9 @@ async function main() {
     const extract = spawnSync('tar.exe', ['-xf', archive, '-C', target], { stdio: 'inherit', windowsHide: true });
     if (extract.status !== 0) throw new Error(`tar.exe failed to extract PowerShell archive (${extract.status})`);
     if (!fs.existsSync(path.join(target, 'pwsh.exe'))) throw new Error('PowerShell extraction completed without pwsh.exe');
-    fs.writeFileSync(marker, JSON.stringify({ version: VERSION, sha256: SHA256, source: PWSH_URL }, null, 2) + '\n');
+    if (sha256(path.join(target, 'pwsh.exe')) !== PWSH_EXE_SHA256)
+      throw new Error('PowerShell executable does not match the reviewed 7.5.4 win-x64 payload.');
+    fs.writeFileSync(marker, JSON.stringify({ version: VERSION, sha256: SHA256, executableSha256: PWSH_EXE_SHA256, source: PWSH_URL }, null, 2) + '\n');
     console.log(`Prepared PowerShell ${VERSION}; SHA-256 ${SHA256}`);
   } finally {
     try { fs.unlinkSync(archive); } catch {}

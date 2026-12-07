@@ -15,6 +15,9 @@ test('hosted NSIS install, GUI, tray and uninstall smoke is limited to disposabl
   assert.match(smoke, /\$env:GITHUB_ACTIONS -ne 'true'/);
   assert.match(smoke, /\$env:RUNNER_TEMP/);
   assert.match(smoke, /\$testRoot\.StartsWith\(\$runnerRoot/);
+  assert.doesNotMatch(workflow, /\$startInfo\.Environment\['LOCALAPPDATA'\]/);
+  assert.doesNotMatch(smoke, /LOCALAPPDATA\s*=/);
+  assert.match(workflow, /OS-native LocalAppData for this disposable account/);
   assert.match(smoke, /WM_CLOSE -> hidden tray-lifetime PASS/);
   assert.match(smoke, /Hosted explicit Quit -> installed app exit PASS/);
   assert.doesNotMatch(smoke, /Set-NetRoute|New-NetRoute|Remove-NetRoute|OVPNConnectorService|nmcli/);
