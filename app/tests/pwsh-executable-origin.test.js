@@ -79,3 +79,27 @@ test('Windows source checkout accepts only app-vendored PowerShell after prepara
     assert.equal(backend._windowsPwshPath(), vendor, 'development requires prepared app-vendored runtime');
   });
 });
+
+
+test('Windows elevated prerequisite installer pins the OS msiexec path, never PATH lookup', () => {
+  // Read only: no MSI, PowerShell, UAC, network or system execution.
+  const source = fs.readFileSync(path.join(__dirname,'..','src','main','platform-backend.js'),'utf8');
+  const begin = source.indexOf('const elevate = [');
+  const end = source.indexOf("].join(';');",begin);
+  assert.ok(begin>=0 && end>begin,'find the actual prerequisite installer command builder');
+  const command = source.slice(begin,end);
+  const slash = String.fromCharCode(92,92);
+  const pinnedExe = 'C:' + slash + 'Windows' + slash + 'System32' + slash + 'msiexec.exe';
+  assert.ok(command.includes(pinnedExe),'Windows Installer must use fixed OS-owned System32 path');
+  assert.match(command,/GetFolderPath\(\[Environment\+SpecialFolder\]::System\)/);
+  assert.match(command,/OIG_SYSTEM_EXEC_ROOT_MISMATCH/);
+  assert.match(command,/OIG_SYSTEM_MSIEXEC_UNAVAILABLE/);
+  assert.match(command,/OIG_SYSTEM_MSIEXEC_REPARSE_DENIED/);
+  assert.match(command,/Start-Process -FilePath \$msiexec -Verb RunAs -Wait -PassThru/);
+  assert.doesNotMatch(command,/Start-Process -FilePath ['"]?msiexec\.exe/);
+  const launch = command.indexOf('Start-Process -FilePath $msiexec');
+  for(const guard of ['OIG_SYSTEM_EXEC_ROOT_MISMATCH',
+    'OIG_SYSTEM_MSIEXEC_UNAVAILABLE','OIG_SYSTEM_MSIEXEC_REPARSE_DENIED']){
+    assert.ok(command.indexOf(guard)<launch,'guard must execute before launch: '+guard);
+  }
+});
