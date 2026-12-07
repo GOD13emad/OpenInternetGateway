@@ -220,6 +220,7 @@ class Backend {
     const selected=this.windowsLocalAppDataRoot===undefined
       ? standardLocal : this.windowsLocalAppDataRoot;
     if(typeof selected!=='string' || !path.isAbsolute(selected)
+      || selected.split(/[\\/]+/).some(part=>part==='.' || part==='..')
       || !sameNativePath(path.resolve(selected),selected))
       throw new Error('OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED');
     if(this.windowsLocalAppDataRoot===undefined) {
