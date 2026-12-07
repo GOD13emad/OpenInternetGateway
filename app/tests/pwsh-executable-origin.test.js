@@ -200,7 +200,7 @@ test('owned ephemeral updater runtime replaces only its own marked directory', (
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-updater-native-temp-'));
   const backend=Object.create(Backend.prototype);
   backend.platform='win32'; backend.tempRoot=temp;
-  const root=path.join(temp,'OpenInternetGateway-Updater');
+  const root=path.join(fs.realpathSync.native(temp),'OpenInternetGateway-Updater');
   const unrelated=path.join(temp,'unrelated-owned-data');
   fs.mkdirSync(unrelated);fs.writeFileSync(path.join(unrelated,'keep'),'KEEP');
   try {
