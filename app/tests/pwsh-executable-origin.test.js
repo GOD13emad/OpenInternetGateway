@@ -194,3 +194,51 @@ test('exact canonical versioned update stage rejects path traversal before files
   assert.equal(fs.existsSync(path.join(root,'updates')),false,
     'bad paths and digests must refuse before staging directories or helper writes');
 });
+
+
+test('owned ephemeral updater runtime replaces only its own marked directory', () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-updater-native-temp-'));
+  const backend=Object.create(Backend.prototype);
+  backend.platform='win32'; backend.tempRoot=temp;
+  const root=path.join(temp,'OpenInternetGateway-Updater');
+  const unrelated=path.join(temp,'unrelated-owned-data');
+  fs.mkdirSync(unrelated);fs.writeFileSync(path.join(unrelated,'keep'),'KEEP');
+  try {
+    assert.equal(backend._isolatedWindowsUpdaterRuntimeRoot(),root);
+    const stage=backend._prepareIsolatedWindowsUpdaterDirectory(root);
+    assert.equal(stage,path.join(root,'pwsh-helper'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(stage,'.oig-temporary-updater-owner.json'),'utf8')).schema,1);
+    fs.writeFileSync(path.join(stage,'stale-staging'), 'only removed under marked staging');
+    assert.equal(backend._prepareIsolatedWindowsUpdaterDirectory(root),stage);
+    assert.equal(fs.existsSync(path.join(stage,'stale-staging')),false);
+    assert.equal(fs.readFileSync(path.join(unrelated,'keep'),'utf8'),'KEEP');
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+});
+
+test('unmarked helper directory and aliased temporary root fail closed before cleanup', () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-updater-reject-'));
+  const b=Object.create(Backend.prototype); b.platform='win32'; b.tempRoot=temp;
+  try {
+    const root=b._isolatedWindowsUpdaterRuntimeRoot();
+    const stage=path.join(root,'pwsh-helper');
+    fs.mkdirSync(stage);fs.writeFileSync(path.join(stage,'keep'),'MUST_NOT_DELETE');
+    assert.throws(()=>b._prepareIsolatedWindowsUpdaterDirectory(root),/ENOENT|OIG_UPDATER_EXISTING_MARKER_UNTRUSTED/);
+    assert.equal(fs.readFileSync(path.join(stage,'keep'),'utf8'),'MUST_NOT_DELETE');
+    const alias=path.join(temp,'redirected-temp');
+    fs.mkdirSync(path.join(temp,'real-temp'));
+    fs.symlinkSync(path.join(temp,'real-temp'),alias,process.platform==='win32'?'junction':'dir');
+    b.tempRoot=alias;
+    assert.throws(()=>b._isolatedWindowsUpdaterRuntimeRoot(),/OIG_UPDATER_TEMP_REPARSE_DENIED/);
+    assert.equal(fs.existsSync(path.join(temp,'real-temp','OpenInternetGateway-Updater')),false);
+  } finally {fs.rmSync(temp,{recursive:true,force:true});}
+});
+
+test('updater binary cannot be staged under release asset directory', () => {
+  const main=fs.readFileSync(path.join(__dirname,'..','src','main','main.js'),'utf8');
+  const backend=fs.readFileSync(path.join(__dirname,'..','src','main','platform-backend.js'),'utf8');
+  assert.match(main,/tempRoot: app\.getPath\('temp'\)/);
+  assert.match(backend,/this\._isolatedWindowsUpdaterRuntimeRoot\(\)/);
+  assert.match(backend,/this\._prepareIsolatedWindowsUpdaterDirectory\(trustedStagingRoot\)/);
+  assert.doesNotMatch(backend,/helperRuntime\s*=\s*path\.join\(updateDir,\s*'pwsh-helper'\)/);
+  assert.match(backend,/OIG_UPDATER_EXISTING_MARKER_MISMATCH/);
+});
