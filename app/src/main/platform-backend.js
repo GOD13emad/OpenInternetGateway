@@ -1154,15 +1154,12 @@ class Backend {
   _selectUpdateAsset(assets, version) {
     const list = Array.isArray(assets) ? assets : [];
     if (this.platform === 'win32') {
-      return list.find(a => a.name === 'OpenInternetGateway-Setup-' + version + '.exe')
-        || list.find(a => /^OpenInternetGateway-Setup-.*\.exe$/i.test(a.name || ''));
+      return list.find(a => a.name === 'OpenInternetGateway-Setup-' + version + '.exe');
     }
     if (this.platform === 'linux') {
       // Automatic Linux updates must remain user-space and never invoke apt/dpkg/sudo.
       // Prefer the AppImage release asset; the DEB remains available for manual/system installs.
-      return list.find(a => a.name === 'OpenInternetGateway-' + version + '-x86_64.AppImage')
-        || list.find(a => /^OpenInternetGateway-.*-x86_64\.AppImage$/i.test(a.name || ''))
-        || list.find(a => /\.AppImage$/i.test(a.name || ''));
+      return list.find(a => a.name === 'OpenInternetGateway-' + version + '-x86_64.AppImage');
     }
     return null;
   }
@@ -1177,7 +1174,8 @@ class Backend {
 
     const release = await this._githubJson('https://api.github.com/repos/GOD13emad/OpenInternetGateway/releases/latest');
     const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
-    if (!latestVersion) throw new Error('GitHub latest release did not contain a version tag.');
+    if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(latestVersion))
+      throw new Error('GitHub stable update version is not a strict numeric release.');
     const asset = this._selectUpdateAsset(release.assets, latestVersion);
     const sums = (release.assets || []).find(a => a.name === 'SHA256SUMS.txt');
     const comparison = this._compareVersions(this.version, latestVersion);
@@ -1232,6 +1230,23 @@ class Backend {
     }
   }
 
+  // A release/renderer-provided pathname is never a directory authority.
+  // Construct exactly one release-specific destination from a strict version
+  // and the sole supported official platform asset name.
+  _approvedUpdateAssetDestination(version, assetName) {
+    if(typeof version!=='string' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version))
+      throw new Error('UPDATE_VERSION_UNTRUSTED');
+    if(typeof this.backendRoot!=='string' || !path.isAbsolute(this.backendRoot))
+      throw new Error('UPDATE_ROOT_UNAVAILABLE');
+    const exactName=this.platform==='win32'
+      ? 'OpenInternetGateway-Setup-'+version+'.exe'
+      : this.platform==='linux'
+        ? 'OpenInternetGateway-'+version+'-x86_64.AppImage' : '';
+    if(!exactName || assetName!==exactName)
+      throw new Error('UPDATE_ASSET_NAME_UNTRUSTED');
+    return path.join(this.backendRoot,'updates','v'+version,exactName);
+  }
+
   _updateResultPath(version) {
     return path.join(this.backendRoot, 'updates', 'v' + String(version || 'unknown'), 'apply-result.json');
   }
@@ -1246,7 +1261,12 @@ class Backend {
     }
     const version = String(downloaded.info.latestVersion);
     const expectedSha = String(downloaded.sha256).toLowerCase();
-    const updateDir = path.dirname(downloaded.path);
+    const approved=this._approvedUpdateAssetDestination(version,downloaded.info.asset?.name);
+    if(typeof downloaded.path!=='string' || path.resolve(downloaded.path)!==path.resolve(approved)
+      || !/^[a-f0-9]{64}$/.test(expectedSha)
+      || downloaded.info.asset.sha256!==expectedSha)
+      throw new Error('UPDATE_ASSET_PATH_OR_DIGEST_UNTRUSTED');
+    const updateDir = path.dirname(approved);
     const resultFile = this._updateResultPath(version);
     fs.mkdirSync(updateDir, { recursive: true });
 
@@ -1470,7 +1490,7 @@ exit 0
       if (checksum !== info.asset.sha256) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
     }
 
-    const destination = path.join(this.backendRoot, 'updates', 'v' + info.latestVersion, info.asset.name);
+    const destination = this._approvedUpdateAssetDestination(info.latestVersion, info.asset.name);
     if (fs.existsSync(destination)) {
       const existing = crypto.createHash('sha256').update(fs.readFileSync(destination)).digest('hex').toLowerCase();
       if (existing === info.asset.sha256) return { ok: true, cached: true, info, path: destination, sha256: existing };

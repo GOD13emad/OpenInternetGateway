@@ -155,3 +155,42 @@ test('runtime integrity gate binds reviewed prepared executable and validates po
   assert.match(preparer,/sha256\(path\.join\(target, 'pwsh\.exe'\)\) === PWSH_EXE_SHA256/);
   assert.match(preparer,/!== PWSH_EXE_SHA256/);
 });
+
+
+test('release asset selector never accepts alternate versions or path-bearing names', () => {
+  const b=Object.create(Backend.prototype);
+  b.platform='win32';
+  const w='OpenInternetGateway-Setup-2.5.19.exe';
+  assert.equal(b._selectUpdateAsset([{name:w}], '2.5.19').name,w);
+  for(const name of ['OpenInternetGateway-Setup-2.5.18.exe',
+    'OpenInternetGateway-Setup-../../other.exe',
+    'OpenInternetGateway-Setup-2.5.19.exe/../bad.exe'])
+    assert.equal(b._selectUpdateAsset([{name}], '2.5.19'),undefined);
+  b.platform='linux';
+  const linux='OpenInternetGateway-2.5.19-x86_64.AppImage';
+  assert.equal(b._selectUpdateAsset([{name:linux}], '2.5.19').name,linux);
+  for(const name of ['OpenInternetGateway-2.5.18-x86_64.AppImage',
+    '../other.AppImage','OpenInternetGateway-../../other.AppImage'])
+    assert.equal(b._selectUpdateAsset([{name}], '2.5.19'),undefined);
+});
+
+test('exact canonical versioned update stage rejects path traversal before filesystem access', async () => {
+  const b=Object.create(Backend.prototype);
+  const root=path.join(os.tmpdir(),'oig-owner-update-path-only-validation-fixture');
+  b.backendRoot=root; b.platform='win32';
+  const version='2.5.19',name='OpenInternetGateway-Setup-2.5.19.exe';
+  const valid=b._approvedUpdateAssetDestination(version,name);
+  assert.equal(valid,path.join(root,'updates','v'+version,name));
+  for(const [v,n] of [['../2.5.19',name],['2.5.19/../other',name],
+    [version,'../../file.exe'],[version,'OpenInternetGateway-Setup-2.5.18.exe']])
+    assert.throws(()=>b._approvedUpdateAssetDestination(v,n),/UPDATE_(VERSION|ASSET_NAME)_UNTRUSTED/);
+  const info={latestVersion:version,asset:{name,sha256:'a'.repeat(64)}};
+  await assert.rejects(b.launchDownloadedUpdate({
+    info,path:path.join(root,'escape.exe'),sha256:'a'.repeat(64)
+  }),/UPDATE_ASSET_PATH_OR_DIGEST_UNTRUSTED/);
+  await assert.rejects(b.launchDownloadedUpdate({
+    info,path:valid,sha256:'b'.repeat(64)
+  }),/UPDATE_ASSET_PATH_OR_DIGEST_UNTRUSTED/);
+  assert.equal(fs.existsSync(path.join(root,'updates')),false,
+    'bad paths and digests must refuse before staging directories or helper writes');
+});
