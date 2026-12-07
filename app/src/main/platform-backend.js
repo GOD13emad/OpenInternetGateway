@@ -1251,6 +1251,63 @@ class Backend {
     return path.join(this.backendRoot, 'updates', 'v' + String(version || 'unknown'), 'apply-result.json');
   }
 
+  _isolatedWindowsUpdaterRuntimeRoot() {
+    // This root comes from Electron app.getPath('temp'), not downloaded asset
+    // metadata, process.env.LOCALAPPDATA or the backend's persisted state.
+    if(this.platform!=='win32' || typeof this.tempRoot!=='string'
+      || !path.isAbsolute(this.tempRoot))
+      throw new Error('OIG_UPDATER_TEMP_ROOT_UNAVAILABLE');
+    const nativeTemp=path.resolve(this.tempRoot);
+    if(!sameNativePath(nativeTemp,this.tempRoot))
+      throw new Error('OIG_UPDATER_TEMP_ROOT_NONCANONICAL');
+    for(let current=nativeTemp;;){
+      const stat=fs.lstatSync(current);
+      if(!stat.isDirectory() || stat.isSymbolicLink()
+        || !sameNativePath(fs.realpathSync.native(current),current))
+        throw new Error('OIG_UPDATER_TEMP_REPARSE_DENIED');
+      const parent=path.dirname(current);
+      if(parent===current)break;
+      current=parent;
+    }
+    const root=path.join(nativeTemp,'OpenInternetGateway-Updater');
+    try{fs.mkdirSync(root);}catch(error){if(error.code!=='EEXIST')throw error;}
+    const stat=fs.lstatSync(root);
+    if(!stat.isDirectory() || stat.isSymbolicLink()
+      || !sameNativePath(fs.realpathSync.native(root),path.resolve(root)))
+      throw new Error('OIG_UPDATER_ROOT_ALIAS_DENIED');
+    return root;
+  }
+
+  _prepareIsolatedWindowsUpdaterDirectory(root) {
+    // Safe replacement only for a prior OIG staging directory with an
+    // explicit ownership marker. Never erase an unrelated Temp folder.
+    const dest=path.join(root,'pwsh-helper');
+    const marker=path.join(dest,'.oig-temporary-updater-owner.json');
+    let existing;
+    try{existing=fs.lstatSync(dest);}catch(error){
+      if(error.code!=='ENOENT')throw error;
+    }
+    if(existing){
+      if(!existing.isDirectory() || existing.isSymbolicLink()
+        || !sameNativePath(fs.realpathSync.native(dest),path.resolve(dest)))
+        throw new Error('OIG_UPDATER_EXISTING_HELPER_UNTRUSTED');
+      const mark=fs.lstatSync(marker);
+      if(!mark.isFile() || mark.isSymbolicLink() || mark.nlink!==1 || mark.size>1024)
+        throw new Error('OIG_UPDATER_EXISTING_MARKER_UNTRUSTED');
+      const prior=JSON.parse(fs.readFileSync(marker,'utf8'));
+      if(prior?.owner!=='OpenInternetGateway-Updater' || prior?.schema!==1
+        || prior?.pwshSha256!==PINNED_PWSH_EXE_SHA256)
+        throw new Error('OIG_UPDATER_EXISTING_MARKER_MISMATCH');
+      fs.rmSync(dest,{recursive:true,force:false});
+    }
+    fs.mkdirSync(dest);
+    fs.writeFileSync(marker,JSON.stringify({
+      owner:'OpenInternetGateway-Updater',schema:1,
+      pwshSha256:PINNED_PWSH_EXE_SHA256
+    }),{flag:'wx',mode:0o600});
+    return dest;
+  }
+
   _windowsPerUserExecutable() {
     return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'open-internet-gateway', 'Open Internet Gateway.exe');
   }
@@ -1329,8 +1386,8 @@ try {
         && !relativePwsh.startsWith('..')
         && !path.isAbsolute(relativePwsh);
       if (pwshIsBundled) {
-        const helperRuntime = path.join(updateDir, 'pwsh-helper');
-        fs.rmSync(helperRuntime, { recursive: true, force: true });
+        const trustedStagingRoot=this._isolatedWindowsUpdaterRuntimeRoot();
+        const helperRuntime=this._prepareIsolatedWindowsUpdaterDirectory(trustedStagingRoot);
         copyDir(bundledPwshRoot, helperRuntime);
         updatePwsh = path.join(helperRuntime, 'pwsh.exe');
         if (!this._verifiedPwshExecutable(updatePwsh))
