@@ -245,21 +245,19 @@ test('updater binary cannot be staged under release asset directory', () => {
 
 
 test('backend initialization is repeatable without following an installed script junction', async () => {
-  // Isolated fixture: the Windows app-data environment is temporarily replaced
-  // only inside this Node test process. No real owner installation is touched.
+  // Isolated fixture: the backend receives an explicit test-only root.
+  // Neither process environment nor the owner's installed state is changed.
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-reinit-qa-'));
-  const previous=process.env.LOCALAPPDATA;
   const root=path.join(temp,'local');
   const packaged=path.join(temp,'resources');
   const scripts=path.join(packaged,'backend','windows','scripts');
   const source=path.join(scripts,'Repeatable-Test.ps1');
-  process.env.LOCALAPPDATA=root;
   try {
     fs.mkdirSync(scripts,{recursive:true});
     fs.writeFileSync(source,'Write-Output VERSION_ONE');
     const backend=new Backend({
       version:'test',resourcesPath:packaged,appPath:packaged,
-      userData:temp,tempRoot:temp,emit:()=>{}
+      userData:temp,tempRoot:temp,windowsLocalAppDataRoot:root,emit:()=>{}
     });
     backend.platform='win32';
     await backend.initialize();
@@ -286,8 +284,6 @@ test('backend initialization is repeatable without following an installed script
     fs.unlinkSync(installed); // remove only the fixture's link
     fs.renameSync(parked,installed);
   } finally {
-    if(previous===undefined)delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA=previous;
     fs.rmSync(temp,{recursive:true,force:true});
   }
 });
@@ -296,7 +292,6 @@ test('backend initialization is repeatable without following an installed script
 test('OS-managed ancestor junctions can be canonicalized without trusting directly linked roots', async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-ancestor-alias-'));
   const actual=path.join(temp,'backing'), alias=path.join(temp,'os-selected-alias');
-  const previous=process.env.LOCALAPPDATA;
   fs.mkdirSync(actual);
   try {
     fs.symlinkSync(actual,alias,process.platform==='win32'?'junction':'dir');
@@ -312,17 +307,52 @@ test('OS-managed ancestor junctions can be canonicalized without trusting direct
     const scripts=path.join(resources,'backend','windows','scripts');
     fs.mkdirSync(scripts,{recursive:true});
     fs.writeFileSync(path.join(scripts,'Os-Canonical.ps1'),'Write-Output SAFE');
-    process.env.LOCALAPPDATA=path.join(alias,'local');
     const hosted=new Backend({version:'test',resourcesPath:path.join(alias,'resources'),
-      appPath:path.join(alias,'resources'),userData:actual,tempRoot:path.join(alias,'temp'),emit:()=>{}});
+      appPath:path.join(alias,'resources'),userData:actual,tempRoot:path.join(alias,'temp'),
+      windowsLocalAppDataRoot:path.join(alias,'local'),emit:()=>{}});
     hosted.platform='win32';
     await hosted.initialize();
     await hosted.initialize();
     assert.equal(fs.readFileSync(path.join(actual,'local','OpenInternetGateway','scripts','Os-Canonical.ps1'),'utf8'),
       'Write-Output SAFE');
   } finally {
-    if(previous===undefined)delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA=previous;
     fs.rmSync(temp,{recursive:true,force:true});
   }
+});
+
+
+test('production Windows backend ignores injected LOCALAPPDATA and refuses relocation before writes', async () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-localappdata-poison-'));
+  const prev=process.env.LOCALAPPDATA;
+  const attackRoot=path.join(temp,'poisoned-local');
+  const nativeLocal=path.join(os.userInfo().homedir,'AppData','Local');
+  const b=new Backend({version:'test',resourcesPath:path.join(temp,'no-resources'),
+    appPath:path.join(temp,'no-app'),userData:temp,emit:()=>{}});
+  b.platform='win32';
+  try {
+    process.env.LOCALAPPDATA=attackRoot;
+    assert.throws(()=>b._windowsLocalAppDataDirectory(),
+      /OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW/);
+    await assert.rejects(b.initialize(),/OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW/);
+    assert.equal(fs.existsSync(attackRoot),false,'poisoned path must not be created');
+    process.env.LOCALAPPDATA=nativeLocal;
+    assert.equal(b._windowsLocalAppDataDirectory(),nativeLocal);
+    delete process.env.LOCALAPPDATA;
+    assert.equal(b._windowsLocalAppDataDirectory(),nativeLocal);
+  } finally {
+    if(prev===undefined)delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA=prev;
+    fs.rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+test('reject relative and traversal-containing fixture roots without touching filesystem', () => {
+  const b=Object.create(Backend.prototype);
+  b.platform='win32';
+  for(const candidate of ['../Local','x/../../outside','']) {
+    b.windowsLocalAppDataRoot=candidate;
+    assert.throws(()=>b._windowsLocalAppDataDirectory(),/OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED/);
+  }
+  b.windowsLocalAppDataRoot=os.tmpdir()+path.sep+'..'+path.sep+'outside';
+  assert.throws(()=>b._windowsLocalAppDataDirectory(),/OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED/);
 });
