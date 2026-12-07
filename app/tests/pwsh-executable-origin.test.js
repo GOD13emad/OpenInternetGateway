@@ -200,7 +200,7 @@ test('owned ephemeral updater runtime replaces only its own marked directory', (
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-updater-native-temp-'));
   const backend=Object.create(Backend.prototype);
   backend.platform='win32'; backend.tempRoot=temp;
-  const root=path.join(temp,'OpenInternetGateway-Updater');
+  const root=path.join(fs.realpathSync.native(temp),'OpenInternetGateway-Updater');
   const unrelated=path.join(temp,'unrelated-owned-data');
   fs.mkdirSync(unrelated);fs.writeFileSync(path.join(unrelated,'keep'),'KEEP');
   try {
@@ -285,6 +285,41 @@ test('backend initialization is repeatable without following an installed script
       'linked destination must not receive application scripts');
     fs.unlinkSync(installed); // remove only the fixture's link
     fs.renameSync(parked,installed);
+  } finally {
+    if(previous===undefined)delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA=previous;
+    fs.rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+
+test('OS-managed ancestor junctions can be canonicalized without trusting directly linked roots', async () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-ancestor-alias-'));
+  const actual=path.join(temp,'backing'), alias=path.join(temp,'os-selected-alias');
+  const previous=process.env.LOCALAPPDATA;
+  fs.mkdirSync(actual);
+  try {
+    fs.symlinkSync(actual,alias,process.platform==='win32'?'junction':'dir');
+    fs.mkdirSync(path.join(actual,'temp'));
+    const b=Object.create(Backend.prototype);
+    b.platform='win32'; b.tempRoot=path.join(alias,'temp');
+    assert.equal(b._isolatedWindowsUpdaterRuntimeRoot(),
+      path.join(fs.realpathSync.native(path.join(actual,'temp')),'OpenInternetGateway-Updater'));
+    b.tempRoot=alias;
+    assert.throws(()=>b._isolatedWindowsUpdaterRuntimeRoot(),/OIG_UPDATER_TEMP_REPARSE_DENIED/);
+
+    const resources=path.join(actual,'resources');
+    const scripts=path.join(resources,'backend','windows','scripts');
+    fs.mkdirSync(scripts,{recursive:true});
+    fs.writeFileSync(path.join(scripts,'Os-Canonical.ps1'),'Write-Output SAFE');
+    process.env.LOCALAPPDATA=path.join(alias,'local');
+    const hosted=new Backend({version:'test',resourcesPath:path.join(alias,'resources'),
+      appPath:path.join(alias,'resources'),userData:actual,tempRoot:path.join(alias,'temp'),emit:()=>{}});
+    hosted.platform='win32';
+    await hosted.initialize();
+    await hosted.initialize();
+    assert.equal(fs.readFileSync(path.join(actual,'local','OpenInternetGateway','scripts','Os-Canonical.ps1'),'utf8'),
+      'Write-Output SAFE');
   } finally {
     if(previous===undefined)delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA=previous;

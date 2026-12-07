@@ -92,18 +92,23 @@ function run(file, args, options = {}) {
 
 function copyDir(src, dst, replaceAppOwned = false) {
   const root=fs.lstatSync(src);
-  if(!root.isDirectory() || root.isSymbolicLink()
-    || !sameNativePath(fs.realpathSync.native(src),path.resolve(src)))
+  if(!root.isDirectory() || root.isSymbolicLink())
     throw new Error('Untrusted PowerShell helper runtime directory');
   fs.mkdirSync(dst, { recursive: true });
   const destination=fs.lstatSync(dst);
-  if(!destination.isDirectory() || destination.isSymbolicLink()
-    || !sameNativePath(fs.realpathSync.native(dst),path.resolve(dst)))
+  if(!destination.isDirectory() || destination.isSymbolicLink())
     throw new Error('Linked backend destination directory denied');
-  for (const item of fs.readdirSync(src, { withFileTypes: true })) {
-    const from = path.join(src, item.name);
-    const to = path.join(dst, item.name);
-    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(dst)))
+  // Resolve only OS-selected ancestor redirects once. Reject direct source,
+  // destination and descendant junctions rather than guessing that a drive
+  // alias (as on Windows Server hosted runners) is hostile.
+  const canonicalSrc=fs.realpathSync.native(src);
+  const canonicalDst=fs.realpathSync.native(dst);
+  if(!path.isAbsolute(canonicalSrc) || !path.isAbsolute(canonicalDst))
+    throw new Error('Untrusted backend copy root');
+  for (const item of fs.readdirSync(canonicalSrc, { withFileTypes: true })) {
+    const from = path.join(canonicalSrc, item.name);
+    const to = path.join(canonicalDst, item.name);
+    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(canonicalDst)))
       throw new Error('Backend copy destination escaped its directory');
     if (item.isSymbolicLink()) throw new Error('Linked PowerShell helper entry denied');
     if (item.isDirectory()) copyDir(from, to, replaceAppOwned);
@@ -120,7 +125,7 @@ function copyDir(src, dst, replaceAppOwned = false) {
         if(prior && (!prior.isFile() || prior.isSymbolicLink() || prior.nlink!==1
           || !sameNativePath(fs.realpathSync.native(to),path.resolve(to))))
           throw new Error('Linked or nonregular backend target denied');
-        const staged=path.join(dst,'.oig-stage-'+crypto.randomBytes(12).toString('hex'));
+        const staged=path.join(canonicalDst,'.oig-stage-'+crypto.randomBytes(12).toString('hex'));
         try{
           fs.copyFileSync(from,staged,fs.constants.COPYFILE_EXCL);
           if(!statIdentityEqual(st,fs.lstatSync(from)))
@@ -209,6 +214,9 @@ class Backend {
       const resource = fs.existsSync(packaged) ? packaged : development;
       if (fs.existsSync(resource)) {
         fs.mkdirSync(installed, { recursive: true });
+        const ownedRoot=fs.lstatSync(installed);
+        if(!ownedRoot.isDirectory() || ownedRoot.isSymbolicLink())
+          throw new Error('Linked Windows backend installation root denied');
         // Upgrade executable control code on every app release while preserving machine-specific runtime/state/evidence.
         for (const file of ['OpenInternetGateway.ps1','OpenInternetGateway-Menu.ps1','Install.ps1','README.md']) {
           const src = path.join(resource, file);
@@ -1284,16 +1292,13 @@ class Backend {
     const nativeTemp=path.resolve(this.tempRoot);
     if(!sameNativePath(nativeTemp,this.tempRoot))
       throw new Error('OIG_UPDATER_TEMP_ROOT_NONCANONICAL');
-    for(let current=nativeTemp;;){
-      const stat=fs.lstatSync(current);
-      if(!stat.isDirectory() || stat.isSymbolicLink()
-        || !sameNativePath(fs.realpathSync.native(current),current))
-        throw new Error('OIG_UPDATER_TEMP_REPARSE_DENIED');
-      const parent=path.dirname(current);
-      if(parent===current)break;
-      current=parent;
-    }
-    const root=path.join(nativeTemp,'OpenInternetGateway-Updater');
+    const selected=fs.lstatSync(nativeTemp);
+    if(!selected.isDirectory() || selected.isSymbolicLink())
+      throw new Error('OIG_UPDATER_TEMP_REPARSE_DENIED');
+    // Electron selects Temp; resolve legitimate operating-system junction
+    // ancestors to their native destination, never accept a linked Temp entry.
+    const canonicalTemp=fs.realpathSync.native(nativeTemp);
+    const root=path.join(canonicalTemp,'OpenInternetGateway-Updater');
     try{fs.mkdirSync(root);}catch(error){if(error.code!=='EEXIST')throw error;}
     const stat=fs.lstatSync(root);
     if(!stat.isDirectory() || stat.isSymbolicLink()
