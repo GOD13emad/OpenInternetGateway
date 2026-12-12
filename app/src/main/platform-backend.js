@@ -101,11 +101,13 @@ function copyDir(src, dst) {
 }
 
 class Backend {
-  constructor({ version, resourcesPath, appPath, userData, emit }) {
+  constructor({ version, resourcesPath, appPath, userData, emit, windowsLocalAppDataRoot }) {
     this.version = version || '';
     this.resourcesPath = resourcesPath;
     this.appPath = appPath;
     this.userData = userData;
+    // Native account path by default; isolated fixtures may explicitly provide a root.
+    this.windowsLocalAppDataRoot = windowsLocalAppDataRoot;
     this.emit = emit || (() => {});
     this.platform = process.platform;
     this.backendRoot = null;
@@ -164,14 +166,43 @@ class Backend {
     }
   }
 
+  _windowsLocalAppDataDirectory() {
+    // OS userInfo differs from os.homedir(): it does not first trust
+    // USERPROFILE. Using LOCALAPPDATA directly in a destination path would
+    // allow process environment injection to steer persistent script writes.
+    const nativeProfile=os.userInfo().homedir;
+    if(typeof nativeProfile!=='string' || !path.isAbsolute(nativeProfile))
+      throw new Error('OIG_WINDOWS_NATIVE_PROFILE_UNAVAILABLE');
+    const standardLocal=path.join(nativeProfile,'AppData','Local');
+    const selected=this.windowsLocalAppDataRoot===undefined
+      ? standardLocal : this.windowsLocalAppDataRoot;
+    if(typeof selected!=='string' || !path.isAbsolute(selected)
+      || selected.split(/[\\/]+/).some(part=>part==='.' || part==='..')
+      || !sameNativePath(path.resolve(selected),selected))
+      throw new Error('OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED');
+    if(this.windowsLocalAppDataRoot===undefined) {
+      // Do not silently relocate or overwrite a legacy installation when
+      // Windows has a redirected KnownFolder. A separate native KnownFolder
+      // migration must be reviewed before handling such a profile.
+      const advertised=process.env.LOCALAPPDATA;
+      if(advertised && (!path.isAbsolute(advertised)
+        || !sameNativePath(path.resolve(advertised),standardLocal)))
+        throw new Error('OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW');
+    }
+    return selected;
+  }
+
   async initialize() {
     if (this.platform === 'win32') {
-      const installed = path.join(process.env.LOCALAPPDATA || os.homedir(), 'OpenInternetGateway');
+      const installed = path.join(this._windowsLocalAppDataDirectory(), 'OpenInternetGateway');
       const packaged = path.join(this.resourcesPath, 'backend', 'windows');
       const development = path.join(this.appPath, 'backend', 'windows');
       const resource = fs.existsSync(packaged) ? packaged : development;
       if (fs.existsSync(resource)) {
         fs.mkdirSync(installed, { recursive: true });
+        const ownedRoot=fs.lstatSync(installed);
+        if(!ownedRoot.isDirectory() || ownedRoot.isSymbolicLink())
+          throw new Error('Linked Windows backend installation root denied');
         // Upgrade executable control code on every app release while preserving machine-specific runtime/state/evidence.
         for (const file of ['OpenInternetGateway.ps1','OpenInternetGateway-Menu.ps1','Install.ps1','README.md']) {
           const src = path.join(resource, file);

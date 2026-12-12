@@ -126,3 +126,63 @@ test('reviewed prepared PowerShell executable has a fixed SHA and updater valida
   assert.match(prepare, /sha256\(path\.join\(target, 'pwsh\.exe'\)\) === PWSH_EXE_SHA256/);
   assert.match(prepare, /!== PWSH_EXE_SHA256/);
 });
+
+test('production Windows backend ignores injected LOCALAPPDATA and refuses relocation before writes', async () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-win-localappdata-poison-'));
+  const prev=process.env.LOCALAPPDATA;
+  const attackRoot=path.join(temp,'poisoned-local');
+  const nativeLocal=path.join(os.userInfo().homedir,'AppData','Local');
+  const b=new Backend({version:'test',resourcesPath:path.join(temp,'no-resources'),
+    appPath:path.join(temp,'no-app'),userData:temp,emit:()=>{}});
+  b.platform='win32';
+  try {
+    process.env.LOCALAPPDATA=attackRoot;
+    assert.throws(()=>b._windowsLocalAppDataDirectory(),
+      /OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW/);
+    await assert.rejects(b.initialize(),/OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW/);
+    assert.equal(fs.existsSync(attackRoot),false,'poisoned path must not be created');
+    process.env.LOCALAPPDATA=nativeLocal;
+    assert.equal(b._windowsLocalAppDataDirectory(),nativeLocal);
+    delete process.env.LOCALAPPDATA;
+    assert.equal(b._windowsLocalAppDataDirectory(),nativeLocal);
+  } finally {
+    if(prev===undefined)delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA=prev;
+    fs.rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+test('reject relative and traversal-containing fixture roots without touching filesystem', () => {
+  const b=Object.create(Backend.prototype);
+  b.platform='win32';
+  for(const candidate of ['../Local','x/../../outside','']) {
+    b.windowsLocalAppDataRoot=candidate;
+    assert.throws(()=>b._windowsLocalAppDataDirectory(),/OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED/);
+  }
+  b.windowsLocalAppDataRoot=os.tmpdir()+path.sep+'..'+path.sep+'outside';
+  assert.throws(()=>b._windowsLocalAppDataDirectory(),/OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED/);
+});
+
+
+test('directly linked application-owned Windows backend root is rejected', async () => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'oig-owned-root-link-denial-'));
+  const profile=path.join(root,'local');
+  const outside=path.join(root,'unrelated');
+  const installed=path.join(profile,'OpenInternetGateway');
+  const resources=path.join(root,'resources');
+  try {
+    fs.mkdirSync(profile);
+    fs.mkdirSync(outside);
+    fs.mkdirSync(path.join(resources,'backend','windows'),{recursive:true});
+    fs.writeFileSync(path.join(outside,'keep'),'PRESERVE');
+    fs.symlinkSync(outside,installed,process.platform==='win32'?'junction':'dir');
+    const backend=new Backend({version:'test',resourcesPath:resources,appPath:resources,
+      userData:root,windowsLocalAppDataRoot:profile,emit:()=>{}});
+    backend.platform='win32';
+    await assert.rejects(backend.initialize(),/Linked Windows backend installation root denied/);
+    assert.equal(fs.readFileSync(path.join(outside,'keep'),'utf8'),'PRESERVE');
+    assert.equal(fs.existsSync(path.join(outside,'OpenInternetGateway.ps1')),false);
+  } finally {
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+});
