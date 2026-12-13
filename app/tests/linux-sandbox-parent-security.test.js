@@ -20,10 +20,11 @@ for raw in ['/tmp/other','',runtime+'/../bad',runtime+'/sub',runtime+'/',runtime
     assert m.trusted_runtime_from_parent(raw,parent)=='', raw
 assert m.trusted_runtime_from_parent(runtime,parent+' (deleted)')==''
 assert m.trusted_runtime_from_parent(runtime, '/home/user/other/Electron')==''
-valid='/opt/vendor/chrome-sandbox'
-for unsafe in ['/tmp/outside/chrome-sandbox','relative','/usr/../tmp/evil','/etc/cron.d/danger','/opt/not\x00valid']:
+valid='/opt/open-internet-gateway/chrome-sandbox'
+for unsafe in ['/tmp/outside/chrome-sandbox','relative','/usr/../tmp/evil','/etc/cron.d/danger','/opt/not\x00valid','/opt/vendor/chrome-sandbox']:
     assert m.admitted_root_helper_path(unsafe)=='', unsafe
 assert m.admitted_root_helper_path(valid)==valid
+assert m.admitted_root_helper_path('/usr/local/lib/chromium/chrome-sandbox')=='/usr/local/lib/chromium/chrome-sandbox'
 
 class FakeStat:
     def __init__(self,mode,uid=0,gid=0):
@@ -38,7 +39,7 @@ with patch.object(m.os,'lstat',side_effect=fake_stat):
         assert m.verified_root_owned_helper(valid,'good')==valid
         assert m.verified_root_owned_helper(valid,'wrong')==''
     def writable(path):
-        if path=='/opt/vendor': return FakeStat(stat.S_IFDIR|0o777)
+        if path=='/opt/open-internet-gateway': return FakeStat(stat.S_IFDIR|0o777)
         return fake_stat(path)
     with patch.object(m.os,'lstat',side_effect=writable):
         with patch.object(m,'sha256_file',return_value='good'):
