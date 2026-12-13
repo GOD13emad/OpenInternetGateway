@@ -72,8 +72,10 @@ jobs:
           # Capture-only isolates Chromium into disposable RUNNER_TEMP, while
           # backend uses the OS-native LocalAppData for this disposable account.
           # Never spoof LOCALAPPDATA to bypass the production path custody gate.
-          $captureRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
+          $chromiumRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
+          $captureRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) 'AppData\Local\OpenInternetGateway\Captures'
           $frame = Join-Path $captureRoot 'dashboard.png'
+          New-Item -ItemType Directory -Path $chromiumRoot -Force | Out-Null
           New-Item -ItemType Directory -Path $captureRoot -Force | Out-Null
           $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
           $startInfo.FileName = Join-Path $installDir 'Open Internet Gateway.exe'
@@ -82,7 +84,7 @@ jobs:
           $startInfo.Environment['OIG_CAPTURE_ONLY'] = '1'
           $startInfo.Environment['OIG_CAPTURE_ROOT'] = $captureRoot
           $startInfo.Environment['OIG_CAPTURE_PATH'] = $frame
-          $startInfo.Environment['APPDATA'] = Join-Path $captureRoot 'Roaming'
+          $startInfo.Environment['APPDATA'] = Join-Path $chromiumRoot 'Roaming'
           $appProcess = [System.Diagnostics.Process]::Start($startInfo)
           if ($null -eq $appProcess) { throw 'Installed dashboard process did not start' }
           try {
