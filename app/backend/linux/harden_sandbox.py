@@ -61,22 +61,28 @@ def trusted_runtime_from_parent(raw, parent_executable=None):
         return ""
 
 
-def admitted_root_helper_path(raw):
-    """Accept configured root-owned helper installations under /opt or /usr.
+# Root-owned system helper locations supported by the packaged product.
+# The optional environment setting may only prioritize one of these paths:
+# it must never reintroduce arbitrary filesystem reads or symlink targets.
+TRUSTED_ROOT_SANDBOX_HELPERS = (
+    "/opt/open-internet-gateway/chrome-sandbox",
+    "/opt/google/chrome/chrome-sandbox",
+    "/usr/lib/chromium/chrome-sandbox",
+    "/usr/lib/chromium-browser/chrome-sandbox",
+    "/usr/local/lib/chromium/chrome-sandbox",
+    "/usr/lib64/chromium/chrome-sandbox",
+    "/usr/lib/x86_64-linux-gnu/chromium/chrome-sandbox",
+)
 
-    Canonical-path permission inspection below is still required before
-    trusting executable bytes. Never probe arbitrary CLI or environment paths.
-    """
+
+def admitted_root_helper_path(raw):
+    """Select only reviewed system installation paths, not raw env strings."""
     if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw:
         return ""
-    if not os.path.isabs(raw) or os.path.normpath(raw) != raw:
-        return ""
-    normalized = os.path.abspath(raw)
-    if normalized != raw:
-        return ""
-    if not (normalized.startswith("/opt/") or normalized.startswith("/usr/")):
-        return ""
-    return normalized
+    for trusted in TRUSTED_ROOT_SANDBOX_HELPERS:
+        if raw == trusted:
+            return trusted
+    return ""
 
 
 def verified_root_owned_helper(raw, expected_hash):
@@ -144,15 +150,10 @@ def main():
         return 0
 
     candidates = []
-    env_candidate = os.environ.get("OIG_CHROME_SANDBOX", "").strip()
+    env_candidate = admitted_root_helper_path(os.environ.get("OIG_CHROME_SANDBOX", "").strip())
     if env_candidate:
         candidates.append(env_candidate)
-    candidates.extend([
-        "/opt/open-internet-gateway/chrome-sandbox",
-        "/opt/google/chrome/chrome-sandbox",
-        "/usr/lib/chromium/chrome-sandbox",
-        "/usr/lib/chromium-browser/chrome-sandbox",
-    ])
+    candidates.extend(TRUSTED_ROOT_SANDBOX_HELPERS)
 
     helper = ""
     for candidate in candidates:
