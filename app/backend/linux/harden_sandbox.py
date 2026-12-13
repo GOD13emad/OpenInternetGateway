@@ -37,7 +37,7 @@ def sha256_file(path):
 def emit(result):
     print(json.dumps(result, separators=(",", ":"), sort_keys=True))
 
-def trusted_runtime_from_parent(raw, parent_executable=None):
+def trusted_runtime_from_parent(raw=None, parent_executable=None):
     """Use the OS-reported *calling executable*, never an arbitrary CLI root.
 
     The installed backend helper is copied to user-data, not next to AppRun.
@@ -45,7 +45,7 @@ def trusted_runtime_from_parent(raw, parent_executable=None):
     child observes that same binary at /proc/<ppid>/exe. Permit only the exact
     directory of the invoking executable, not a symlink or sibling tree.
     """
-    if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw:
+    if raw is not None and (not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw):
         return ""
     try:
         actual_exe = (parent_executable if parent_executable is not None else
@@ -53,8 +53,10 @@ def trusted_runtime_from_parent(raw, parent_executable=None):
         if not actual_exe or not os.path.isabs(actual_exe) or actual_exe.endswith(" (deleted)"):
             return ""
         actual_root = os.path.dirname(os.path.abspath(actual_exe))
-        if (not os.path.isabs(raw) or os.path.normpath(raw) != raw or
-                raw != actual_root or os.path.islink(actual_root)):
+        if os.path.islink(actual_root):
+            return ""
+        if raw is not None and (not os.path.isabs(raw) or
+                os.path.normpath(raw) != raw or raw != actual_root):
             return ""
         return actual_root
     except (OSError, RuntimeError, ValueError):
@@ -119,8 +121,9 @@ def verified_root_owned_helper(raw, expected_hash):
 
 
 def main():
-    requested = sys.argv[1] if len(sys.argv) == 2 else ""
-    runtime = trusted_runtime_from_parent(requested)
+    # The native OS process identity is the only authority; accepting a CLI
+    # filesystem root here is unnecessary and creates a command-line boundary.
+    runtime = trusted_runtime_from_parent() if len(sys.argv) == 1 else ""
     result = {
         "supported": False,
         "hardened": False,

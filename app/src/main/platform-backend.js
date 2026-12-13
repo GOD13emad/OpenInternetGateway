@@ -1,4 +1,4 @@
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -188,7 +188,7 @@ class Backend {
       return { ...base, runtimeRoot };
     }
     try {
-      const r = await run('python3', [helperScript, runtimeRoot], { timeout: 10000 });
+      const r = await run('python3', [helperScript], { timeout: 10000 });
       const parsed = JSON.parse(String(r.stdout || '{}').trim() || '{}');
       let currentProcessNoSandbox = false;
       try {
@@ -366,8 +366,42 @@ class Backend {
     return pwsh;
   }
 
+  _nativeWindowsProgramFilesDirectory() {
+    if (this.platform !== 'win32' || process.platform !== 'win32') return '';
+    if (this._cachedWindowsProgramFiles) return this._cachedWindowsProgramFiles;
+    // Windows Known Folder is an OS API, unlike the attacker-overridable
+    // ProgramFiles and SystemDrive environment variables.
+    // Use only the already SHA-pinned, packaged PowerShell; never PATH lookup.
+    const pwsh = this._windowsPwshPath();
+    if (!pwsh) return '';
+    try {
+      const probe = spawnSync(pwsh, [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        '[System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ProgramFiles)'
+      ], {
+        encoding: 'utf8', windowsHide: true, shell: false,
+        timeout: 8000, maxBuffer: 8192
+      });
+      if (probe.error || probe.status !== 0) return '';
+      const dir = String(probe.stdout || '').trim();
+      if (!dir || /[\r\n\0]/.test(dir) || !path.isAbsolute(dir) ||
+          !sameNativePath(path.resolve(dir), dir)) return '';
+      for (let current = dir;;) {
+        const stat = fs.lstatSync(current);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) return '';
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+      this._cachedWindowsProgramFiles = dir;
+      return dir;
+    } catch { return ''; }
+  }
+
   _windowsConnectorPath() {
-    return path.join(process.env.ProgramFiles || 'C:\\Program Files', 'OpenVPN Connect', 'ovpnconnector.exe');
+    const nativeProgramFiles = this._nativeWindowsProgramFilesDirectory();
+    return nativeProgramFiles
+      ? path.join(nativeProgramFiles, 'OpenVPN Connect', 'ovpnconnector.exe') : '';
   }
 
   _windowsPrerequisiteStatus() {
@@ -449,6 +483,9 @@ class Backend {
 
   async _ensureWindowsConnector() {
     const connector = this._windowsConnectorPath();
+    if (!connector) throw new Error(
+      'Native Windows Program Files Known Folder is unavailable; a verified packaged PowerShell runtime is required.'
+    );
     if (fs.existsSync(connector)) return { ready: true, installed: false, path: connector };
     const dir = path.join(this.backendRoot, 'updates', 'prerequisites');
     const msi = path.join(dir, WINDOWS_OPENVPN_CONNECT.fileName);

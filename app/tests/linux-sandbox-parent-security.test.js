@@ -81,6 +81,36 @@ print(json.dumps({'nativeParentBound':True}))
   assert.deepEqual(JSON.parse(r.stdout),{nativeParentBound:true});
 });
 
+test('Linux sandbox derives runtime solely from the OS parent without a user CLI root', {
+  skip: process.platform !== 'linux' && 'Linux proc runtime path fixture'
+}, () => {
+  const fs = require('node:fs');
+  const source = path.resolve(__dirname, '..', 'backend', 'linux', 'harden_sandbox.py');
+  const backend = fs.readFileSync(path.resolve(__dirname, '..', 'src/main/platform-backend.js'),'utf8');
+  assert.match(backend, /run\('python3', \[helperScript\]/);
+  assert.doesNotMatch(backend, /\[helperScript, runtimeRoot\]/);
+  const nativeChild = String.raw`
+import importlib.util, json, os, sys
+spec=importlib.util.spec_from_file_location('oig_no_user_root',sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+assert m.trusted_runtime_from_parent()==sys.argv[2]
+print(json.dumps({'nativeParentPathAccepted':True}))
+`;
+  const result=spawnSync('python3',['-c',nativeChild,source,path.dirname(process.execPath)],{
+    encoding:'utf8',timeout:10000
+  });
+  assert.equal(result.status,0,result.stderr||result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout),{nativeParentPathAccepted:true});
+  // No CLI filesystem input is required; invoking as a developer in
+  // a non-AppImage Node directory must not write a packaged runtime.
+  const cli=spawnSync('python3',[source],{encoding:'utf8',timeout:10000});
+  assert.equal(cli.status,0,cli.stderr||cli.stdout);
+  const data=JSON.parse(cli.stdout);
+  assert.equal(data.supported,false);
+  assert.equal(data.changed,false);
+  assert.equal(data.hardened,false);
+});
+
 test('Linux sandbox helper fails closed on a direct external CLI path', {
   skip: process.platform !== 'linux' && 'Linux proc and Python security fixture'
 }, () => {
