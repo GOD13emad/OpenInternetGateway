@@ -803,6 +803,43 @@ test('Security: release state cannot steer a downloader to an arbitrary URL or v
   } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
 });
 
+test('Security: verified official release remains installable without launching a child',async()=>{
+  const Backend=require(path.join(root,'src/main/platform-backend.js'));
+  const crypto=require('crypto');
+  const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-trusted-release-'));
+  const name='OpenInternetGateway-Setup-2.5.19.exe';
+  const base='https://github.com/GOD13emad/OpenInternetGateway/releases/download/v2.5.19/';
+  const payload=Buffer.from('isolated trusted release test fixture');
+  const sha=crypto.createHash('sha256').update(payload).digest('hex');
+  try {
+    const backend=new Backend({version:'2.5.18',resourcesPath:tmp,appPath:tmp,userData:tmp,emit:()=>{}});
+    backend.backendRoot=tmp;backend.platform='win32';
+    backend._githubJson=async url=>{
+      assert.equal(url,'https://api.github.com/repos/GOD13emad/OpenInternetGateway/releases/latest');
+      return {tag_name:'v2.5.19',name:'Verified fixture',published_at:'2026-12-13T00:00:00Z',
+        assets:[{name,browser_download_url:base+name,digest:'sha256:'+sha,size:payload.length},
+          {name:'SHA256SUMS.txt',browser_download_url:base+'SHA256SUMS.txt'}]};
+    };
+    let checksumCalls=0,downloadCalls=0;
+    backend._curlText=async url=>{checksumCalls++;assert.equal(url,base+'SHA256SUMS.txt');return sha+'  '+name+'\n';};
+    backend._downloadWithSha256=async(url,destination)=>{
+      downloadCalls++;assert.equal(url,base+name);
+      assert.equal(destination,path.join(tmp,'updates','v2.5.19',name));
+      fs.writeFileSync(destination,payload);
+      return {sha256:sha,bytes:payload.length};
+    };
+    const downloaded=await backend.downloadUpdate();
+    assert.equal(downloaded.ok,true);
+    assert.equal(downloaded.cached,false);
+    assert.equal(downloaded.sha256,sha);
+    assert.equal(checksumCalls,1);
+    assert.equal(downloadCalls,1);
+    backend._requireWindowsPwsh=()=>{throw new Error('STOP_BEFORE_SPAWN');};
+    await assert.rejects(backend.launchDownloadedUpdate(downloaded),/STOP_BEFORE_SPAWN/);
+    assert.equal(fs.existsSync(path.join(tmp,'updates','v2.5.19','apply-update.ps1')),true);
+  } finally {fs.rmSync(tmp,{recursive:true,force:true});}
+});
+
 test('Security: update download refuses redirected cache before writes',async(t)=>{
   const Backend=require(path.join(root,'src/main/platform-backend.js'));
   const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-cache-owner-'));
