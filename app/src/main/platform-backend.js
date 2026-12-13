@@ -85,6 +85,26 @@ function officialReleaseAssetUrl(version, assetName, receivedUrl) {
   return expected;
 }
 
+// The update cache is user-local but is still a process-input boundary:
+// reject symlink/junction redirection *before* the downloader writes a partial.
+function ensureOwnedReleaseDownloadDirectory(backendRoot, version) {
+  if (typeof backendRoot !== 'string' || !path.isAbsolute(backendRoot) ||
+      !sameNativePath(path.resolve(backendRoot), backendRoot)) {
+    throw new Error('Invalid owned backend root for the release cache.');
+  }
+  const updateRoot = path.join(backendRoot, 'updates');
+  const versionRoot = path.join(updateRoot, 'v' + version);
+  for (const [index, directory] of [backendRoot, updateRoot, versionRoot].entries()) {
+    if (index > 0 && !fs.existsSync(directory)) fs.mkdirSync(directory, { mode: 0o700 });
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() ||
+        !sameNativePath(fs.realpathSync.native(directory), directory)) {
+      throw new Error('Untrusted release update directory or redirected owner path.');
+    }
+  }
+  return versionRoot;
+}
+
 function stripAnsi(value) {
   return String(value || '').replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, '');
 }
@@ -1549,8 +1569,15 @@ exit 0
       if (checksum !== verifiedSha) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
     }
 
-    const destination = path.join(this.backendRoot, 'updates', 'v' + version, expectedName);
-    if (fs.existsSync(destination)) {
+    const destination = path.join(ensureOwnedReleaseDownloadDirectory(this.backendRoot, version), expectedName);
+    let existingStat = null;
+    try { existingStat = fs.lstatSync(destination); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (existingStat && (!existingStat.isFile() || existingStat.isSymbolicLink() ||
+        !sameNativePath(fs.realpathSync.native(destination), destination))) {
+      throw new Error('Untrusted cached update payload path.');
+    }
+    if (existingStat) {
       const existing = crypto.createHash('sha256').update(fs.readFileSync(destination)).digest('hex').toLowerCase();
       if (existing === verifiedSha) return { ok: true, cached: true, info, path: destination, sha256: existing };
       try { fs.unlinkSync(destination); } catch {}
