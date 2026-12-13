@@ -38,10 +38,7 @@
       "artifactName": "OpenInternetGateway-Setup-${version}.${ext}",
       "icon": "assets/icon.ico",
       "requestedExecutionLevel": "asInvoker",
-      "publish": {
-        "provider": "github",
-        "publishAutoUpdate": false
-      },
+      "verifyUpdateCodeSignature": false,
       "fileOptions": {
         "extraResources": [
           {
