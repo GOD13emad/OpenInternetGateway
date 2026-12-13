@@ -71,10 +71,12 @@ def admitted_root_helper_path(raw):
         return ""
     if not os.path.isabs(raw) or os.path.normpath(raw) != raw:
         return ""
-    if not any(os.path.commonpath((root, raw)) == root
-               for root in ("/opt", "/usr")):
+    normalized = os.path.abspath(raw)
+    if normalized != raw:
         return ""
-    return raw
+    if not (normalized.startswith("/opt/") or normalized.startswith("/usr/")):
+        return ""
+    return normalized
 
 
 def verified_root_owned_helper(raw, expected_hash):
@@ -117,7 +119,10 @@ def main():
         "supported": False,
         "hardened": False,
         "changed": False,
-        "runtimeRoot": runtime,
+        # The parent executable pathname can contain private home/profile
+        # metadata. Only the Electron caller receives this OS detail directly
+        # through process.execPath; do not write it into helper JSON/logs.
+        "runtimeRoot": "",
         "helper": "",
         "reason": "",
     }
@@ -134,7 +139,7 @@ def main():
     try:
         local_hash = sha256_file(local_sandbox)
     except Exception as exc:
-        result["reason"] = f"Could not hash runtime chrome-sandbox: {exc}"
+        result["reason"] = "Could not hash runtime chrome-sandbox."
         emit(result)
         return 0
 
@@ -214,7 +219,7 @@ def main():
             else "Sandbox helper or AppRun verification did not pass."
         )
     except Exception as exc:
-        result["reason"] = f"Sandbox hardening failed safely: {exc}"
+        result["reason"] = "Sandbox hardening failed safely."
 
     emit(result)
     return 0
