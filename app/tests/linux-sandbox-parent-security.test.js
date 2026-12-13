@@ -7,6 +7,9 @@ test('Linux sandbox helper admits only the caller executable root and safe root-
   skip: process.platform !== 'linux' && 'Linux proc and Python security fixture'
 }, () => {
   const source = path.resolve(__dirname, '..', 'backend', 'linux', 'harden_sandbox.py');
+  const sourceText = require('node:fs').readFileSync(source,'utf8');
+  assert.match(sourceText,/result\[\"helper\"\] = \"verified-root-owned\"/);
+  assert.doesNotMatch(sourceText,/result\[\"helper\"\] = helper/);
   const script = String.raw`
 import importlib.util, json, os, stat, sys
 from unittest.mock import patch
