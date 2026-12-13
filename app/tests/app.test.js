@@ -758,6 +758,81 @@ test('Linux exact relay switch preserves gateway intent atomically and records p
 });
 
 
+test('Security: reject state-controlled process arguments before any profile operation',async()=>{
+  const Backend=require(path.join(root,'src/main/platform-backend.js'));
+  const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-sha-guard-'));
+  try {
+    const backend=new Backend({version:'test',resourcesPath:tmp,appPath:tmp,userData:tmp,emit:()=>{}});
+    backend.backendRoot=tmp;
+    let reachedProfiles=0;
+    backend.profiles=async()=>{reachedProfiles+=1;return {profiles:[]};};
+    for (const sha of ['a'.repeat(63)+';','--help','a'.repeat(65),'../../malicious.ps1']) {
+      await assert.rejects(backend.connectProfile(sha),/SHA-256/);
+    }
+    assert.equal(reachedProfiles,0);
+    assert.equal(fs.existsSync(path.join(tmp,'state','exact-profile.request')),false);
+  } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+});
+
+test('Security: release state cannot steer a downloader to an arbitrary URL or version',async()=>{
+  const Backend=require(path.join(root,'src/main/platform-backend.js'));
+  const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-release-guard-'));
+  const name='OpenInternetGateway-Setup-2.5.19.exe';
+  const url='https://github.com/GOD13emad/OpenInternetGateway/releases/download/v2.5.19/'+name;
+  try {
+    const backend=new Backend({version:'2.5.18',resourcesPath:tmp,appPath:tmp,userData:tmp,emit:()=>{}});
+    backend.backendRoot=tmp;backend.platform='win32';
+    let networkCalls=0;
+    backend._curlText=async()=>{networkCalls+=1;throw new Error('UNEXPECTED_NETWORK');};
+    backend._downloadWithSha256=async()=>{networkCalls+=1;throw new Error('UNEXPECTED_NETWORK');};
+    const base={latestVersion:'2.5.19',updateAvailable:true,asset:{name,url,sha256:'a'.repeat(64)}};
+    const invalid=[
+      {...base,latestVersion:'2.5.19/../../outside'},
+      {...base,asset:{...base.asset,url:'https://attacker.example/--upload-file'}},
+      {...base,asset:{...base.asset,url:'-K/evil.cfg'}},
+      {...base,asset:{...base.asset,name:'--upload-file'}},
+      {...base,asset:{...base.asset,sha256:'a;id'}},
+      {...base,checksumsUrl:'https://attacker.example/SHA256SUMS.txt'}
+    ];
+    for(const data of invalid){
+      backend.updateInfo=async()=>data;
+      await assert.rejects(backend.downloadUpdate(),/Untrusted|SHA-256|Release asset/);
+    }
+    assert.equal(networkCalls,0);
+    assert.equal(fs.existsSync(path.join(tmp,'updates')),false);
+  } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+});
+
+test('Security: downloaded updater refuses external paths and redirected version directories',async(t)=>{
+  const Backend=require(path.join(root,'src/main/platform-backend.js'));
+  const crypto=require('crypto');
+  const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-update-payload-'));
+  const outside=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-update-external-'));
+  const name='OpenInternetGateway-Setup-2.5.19.exe';
+  const payload=path.join(outside,name);
+  const bytes=Buffer.from('test fixture, not an executable');
+  fs.writeFileSync(payload,bytes);
+  const sha256=crypto.createHash('sha256').update(bytes).digest('hex');
+  try{
+    const backend=new Backend({version:'2.5.18',resourcesPath:tmp,appPath:tmp,userData:tmp,emit:()=>{}});
+    backend.backendRoot=tmp;backend.platform='win32';
+    const info={latestVersion:'2.5.19',asset:{name,sha256}};
+    await assert.rejects(backend.launchDownloadedUpdate({path:payload,info,sha256}),/escaped its exact versioned download directory/);
+    assert.equal(fs.existsSync(path.join(tmp,'updates')),false);
+    const updates=path.join(tmp,'updates');fs.mkdirSync(updates);
+    const linked=path.join(updates,'v2.5.19');
+    try { fs.symlinkSync(outside,linked,'dir'); }
+    catch(error){if(process.platform==='win32'&&['EPERM','EACCES'].includes(error.code)){t.diagnostic('Windows symlink creation unavailable');return;}throw error;}
+    await assert.rejects(backend.launchDownloadedUpdate({
+      path:path.join(linked,name),info,sha256
+    }),/Untrusted update payload path or redirected directory/);
+    assert.equal(fs.existsSync(path.join(outside,'apply-update.ps1')),false);
+  } finally {
+    fs.rmSync(tmp,{recursive:true,force:true});
+    fs.rmSync(outside,{recursive:true,force:true});
+  }
+});
+
 test('automatic updater prefers user-space assets and avoids elevation paths',()=>{
   const Backend=require(path.join(root,'src/main/platform-backend.js'));
   const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-update-select-'));
