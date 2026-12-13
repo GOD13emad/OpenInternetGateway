@@ -18,20 +18,14 @@
   },
   "devDependencies": {
     "electron": "44.10.2",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "27.0.0-alpha.17"
   },
   "build": {
     "appId": "io.openinternet.gateway",
     "productName": "Open Internet Gateway",
-    "asar": true,
     "directories": {
       "output": "dist"
     },
-    "files": [
-      "src/**/*",
-      "assets/**/*",
-      "package.json"
-    ],
     "win": {
       "target": [
         {
@@ -43,21 +37,23 @@
       ],
       "artifactName": "OpenInternetGateway-Setup-${version}.${ext}",
       "icon": "assets/icon.ico",
-      "extraResources": [
-        {
-          "from": "backend/windows",
-          "to": "backend/windows"
-        },
-        {
-          "from": "common",
-          "to": "backend/common"
-        },
-        {
-          "from": "vendor/pwsh",
-          "to": "pwsh"
-        }
-      ],
-      "requestedExecutionLevel": "asInvoker"
+      "requestedExecutionLevel": "asInvoker",
+      "fileOptions": {
+        "extraResources": [
+          {
+            "from": "backend/windows",
+            "to": "backend/windows"
+          },
+          {
+            "from": "common",
+            "to": "backend/common"
+          },
+          {
+            "from": "vendor/pwsh",
+            "to": "pwsh"
+          }
+        ]
+      }
     },
     "nsis": {
       "oneClick": true,
@@ -77,25 +73,33 @@
       "category": "Network",
       "artifactName": "OpenInternetGateway-${version}-${arch}.${ext}",
       "icon": "assets/icon.png",
-      "extraResources": [
-        {
-          "from": "backend/linux",
-          "to": "backend/linux"
-        },
-        {
-          "from": "common",
-          "to": "backend/common"
-        }
-      ],
       "maintainer": "GOD13emad <GOD13emad@users.noreply.github.com>",
-      "syncDesktopName": true,
-      "synopsis": "Validated self-healing full-device Internet gateway"
+      "synopsis": "Validated self-healing full-device Internet gateway",
+      "fileOptions": {
+        "extraResources": [
+          {
+            "from": "backend/linux",
+            "to": "backend/linux"
+          },
+          {
+            "from": "common",
+            "to": "backend/common"
+          }
+        ]
+      }
     },
     "afterPack": "tools/afterPack.js",
     "deb": {
       "afterInstall": "build/linux-after-install.sh"
     },
-    "afterAllArtifactBuild": "tools/afterAllArtifactBuild.js"
+    "afterAllArtifactBuild": "tools/afterAllArtifactBuild.js",
+    "fileOptions": {
+      "files": [
+        "src/**/*",
+        "assets/**/*",
+        "package.json"
+      ]
+    }
   },
   "homepage": "https://github.com/GOD13emad/OpenInternetGateway",
   "repository": {
