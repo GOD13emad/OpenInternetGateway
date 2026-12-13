@@ -60,6 +60,31 @@ const WINDOWS_OPENVPN_CONNECT = Object.freeze({
   sha256: '31347812dd37dbbb69bc47de842eb179827266e9dfb45e7f6ce10c5d71a5bad6'
 });
 
+// Strict data admission at the boundary between downloaded/local state and OS processes.
+function checkedSha256(value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/i.test(value)) {
+    throw new Error('SHA-256 must contain exactly 64 hexadecimal digits.');
+  }
+  return value.toLowerCase();
+}
+
+function checkedReleaseVersion(value) {
+  if (typeof value !== 'string' || value.length > 64 ||
+      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/.test(value)) {
+    throw new Error('Untrusted release version format; refusing update.');
+  }
+  return value;
+}
+
+function officialReleaseAssetUrl(version, assetName, receivedUrl) {
+  const expected = 'https://github.com/GOD13emad/OpenInternetGateway/releases/download/v'
+    + version + '/' + assetName;
+  if (typeof receivedUrl !== 'string' || receivedUrl !== expected) {
+    throw new Error('Untrusted GitHub release asset URL; refusing external command.');
+  }
+  return expected;
+}
+
 function stripAnsi(value) {
   return String(value || '').replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, '');
 }
@@ -617,14 +642,15 @@ class Backend {
   }
 
   async connectProfile(sha256) {
-    const wanted = String(sha256 || '').toLowerCase();
-    if (!wanted) throw new Error('Profile SHA-256 is required.');
+    if (!sha256) throw new Error('Profile SHA-256 is required.');
+    const wanted = checkedSha256(String(sha256));
     const list = await this.profiles();
     const profile = list.profiles.find(p => p.sha256 === wanted);
     if (!profile) throw new Error('Selected profile is no longer in the active config pool.');
     if (profile.quarantined) throw new Error('Selected profile is quarantined after repeated failures.');
     const previousActive = list.profiles.find(p => p.active);
-    const previousSha = String(previousActive?.sha256 || list.preferredSha || '').toLowerCase();
+    const previousShaRaw = String(previousActive?.sha256 || list.preferredSha || '').toLowerCase();
+    const previousSha = /^[0-9a-f]{64}$/.test(previousShaRaw) ? previousShaRaw : '';
     const previousProfile = previousActive || list.profiles.find(p => String(p.sha256 || '').toLowerCase() === previousSha);
     const preferredPath = path.join(this.backendRoot, 'state', 'preferred-profile.json');
     const savePreferred = () => this._writeJson(preferredPath, {
@@ -637,6 +663,7 @@ class Backend {
 
     const request = path.join(this.backendRoot, 'state', 'exact-profile.request');
     const requestExact = async (sha, country, host) => {
+      sha = checkedSha256(sha);
       // Both Windows and Linux receive the selected SHA explicitly. Legacy
       // request files are removed so an old/stale exact request can never
       // affect a later app session.
@@ -1187,8 +1214,9 @@ class Backend {
     }
 
     const release = await this._githubJson('https://api.github.com/repos/GOD13emad/OpenInternetGateway/releases/latest');
-    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
-    if (!latestVersion) throw new Error('GitHub latest release did not contain a version tag.');
+    const rawVersion = String(release.tag_name || '').replace(/^v/i, '');
+    if (!rawVersion) throw new Error('GitHub latest release did not contain a version tag.');
+    const latestVersion = checkedReleaseVersion(rawVersion);
     const asset = this._selectUpdateAsset(release.assets, latestVersion);
     const sums = (release.assets || []).find(a => a.name === 'SHA256SUMS.txt');
     const comparison = this._compareVersions(this.version, latestVersion);
@@ -1255,9 +1283,38 @@ class Backend {
     if (!downloaded?.path || !downloaded?.info?.latestVersion || !downloaded?.sha256) {
       throw new Error('Verified update payload is incomplete; refusing to launch an update.');
     }
-    const version = String(downloaded.info.latestVersion);
-    const expectedSha = String(downloaded.sha256).toLowerCase();
-    const updateDir = path.dirname(downloaded.path);
+    const version = checkedReleaseVersion(downloaded.info.latestVersion);
+    const expectedSha = checkedSha256(downloaded.sha256);
+    const expectedName = this.platform === 'win32'
+      ? 'OpenInternetGateway-Setup-' + version + '.exe'
+      : this.platform === 'linux'
+        ? 'OpenInternetGateway-' + version + '-x86_64.AppImage' : '';
+    if (!expectedName || downloaded.info.asset?.name !== expectedName ||
+        checkedSha256(downloaded.info.asset.sha256) !== expectedSha) {
+      throw new Error('Update asset identity or checksum is not trusted.');
+    }
+    const expectedPath = path.join(this.backendRoot, 'updates', 'v' + version, expectedName);
+    if (typeof downloaded.path !== 'string' ||
+        !sameNativePath(path.resolve(downloaded.path), path.resolve(expectedPath))) {
+      throw new Error('Update payload escaped its exact versioned download directory.');
+    }
+    // Refuse redirected payloads or directories, including a Windows junction in
+    // the per-user update tree. Inspect before any helper files are written.
+    const boundary = path.resolve(this.backendRoot);
+    for (let cursor = expectedPath;; cursor = path.dirname(cursor)) {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink() || (cursor === expectedPath ? !st.isFile() : !st.isDirectory())) {
+        throw new Error('Untrusted update payload path or redirected directory.');
+      }
+      if (sameNativePath(cursor, boundary)) break;
+      if (cursor === path.dirname(cursor) || !path.resolve(cursor).startsWith(boundary + path.sep)) {
+        throw new Error('Update path is outside the owned backend root.');
+      }
+    }
+    if (this._sha256File(expectedPath).toLowerCase() !== expectedSha) {
+      throw new Error('Update payload changed after checksum verification.');
+    }
+    const updateDir = path.dirname(expectedPath);
     const resultFile = this._updateResultPath(version);
     fs.mkdirSync(updateDir, { recursive: true });
 
@@ -1468,28 +1525,39 @@ exit 0
   async downloadUpdate() {
     const info = await this.updateInfo(true);
     if (!info.asset?.url || !info.asset?.name) throw new Error('No compatible update asset was published for this platform.');
+    const version = checkedReleaseVersion(info.latestVersion);
+    const expectedName = this.platform === 'win32'
+      ? 'OpenInternetGateway-Setup-' + version + '.exe'
+      : this.platform === 'linux'
+        ? 'OpenInternetGateway-' + version + '-x86_64.AppImage' : '';
+    if (!expectedName || info.asset.name !== expectedName) {
+      throw new Error('Release asset name is not the exact expected versioned payload.');
+    }
+    const verifiedUrl = officialReleaseAssetUrl(version, expectedName, info.asset.url);
     if (!info.updateAvailable) {
       return { ok: true, alreadyCurrent: true, info, path: null };
     }
     if (!info.asset.sha256) throw new Error('GitHub release asset has no SHA-256 digest; refusing an unverifiable update.');
+    const verifiedSha = checkedSha256(info.asset.sha256);
 
     if (info.checksumsUrl) {
-      const sums = await this._curlText(info.checksumsUrl, 20);
+      const checksumsUrl = officialReleaseAssetUrl(version, 'SHA256SUMS.txt', info.checksumsUrl);
+      const sums = await this._curlText(checksumsUrl, 20);
       const line = sums.split(/\r?\n/).find(x => x.trim().endsWith('  ' + info.asset.name));
       if (!line) throw new Error('Published SHA256SUMS does not include the selected update asset.');
       const checksum = line.trim().split(/\s+/)[0].toLowerCase();
-      if (checksum !== info.asset.sha256) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
+      if (checksum !== verifiedSha) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
     }
 
-    const destination = path.join(this.backendRoot, 'updates', 'v' + info.latestVersion, info.asset.name);
+    const destination = path.join(this.backendRoot, 'updates', 'v' + version, expectedName);
     if (fs.existsSync(destination)) {
       const existing = crypto.createHash('sha256').update(fs.readFileSync(destination)).digest('hex').toLowerCase();
-      if (existing === info.asset.sha256) return { ok: true, cached: true, info, path: destination, sha256: existing };
+      if (existing === verifiedSha) return { ok: true, cached: true, info, path: destination, sha256: existing };
       try { fs.unlinkSync(destination); } catch {}
     }
 
-    const downloaded = await this._downloadWithSha256(info.asset.url, destination);
-    if (downloaded.sha256 !== info.asset.sha256) {
+    const downloaded = await this._downloadWithSha256(verifiedUrl, destination);
+    if (downloaded.sha256 !== verifiedSha) {
       try { fs.unlinkSync(destination); } catch {}
       throw new Error('Downloaded update SHA-256 does not match the published GitHub release digest.');
     }
