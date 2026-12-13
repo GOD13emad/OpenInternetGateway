@@ -62,6 +62,25 @@ print(json.dumps({'ok':True,'scope':'pure security fixture','privileges_changed'
   assert.deepEqual(JSON.parse(r.stdout),{ok:true,scope:'pure security fixture',privileges_changed:false});
 });
 
+test('Linux sandbox helper native proc parent executable matches Node process.execPath', {
+  skip: process.platform !== 'linux' && 'Linux native proc parent'
+}, () => {
+  const source = path.resolve(__dirname, '..', 'backend', 'linux', 'harden_sandbox.py');
+  const expected = path.dirname(process.execPath);
+  const script = String.raw`
+import importlib.util, json, os, sys
+spec=importlib.util.spec_from_file_location('oig_sandbox_native',sys.argv[1])
+m=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+assert m.trusted_runtime_from_parent(sys.argv[2])==sys.argv[2]
+assert m.trusted_runtime_from_parent('/tmp/foreign')==''
+print(json.dumps({'nativeParentBound':True}))
+`;
+  const r = spawnSync('python3', ['-c', script, source, expected], {encoding:'utf8', timeout:10000});
+  assert.equal(r.status,0,r.stderr||r.stdout);
+  assert.deepEqual(JSON.parse(r.stdout),{nativeParentBound:true});
+});
+
 test('Linux sandbox helper fails closed on a direct external CLI path', {
   skip: process.platform !== 'linux' && 'Linux proc and Python security fixture'
 }, () => {
