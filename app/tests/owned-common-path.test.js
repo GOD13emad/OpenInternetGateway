@@ -38,6 +38,12 @@ test('Linux config factory admits only the canonical package-owned common direct
         assert.notEqual(res.status, 0);
         assert.match(res.stderr, /OIG_COMMON_(PATH_UNTRUSTED|OUTSIDE_PACKAGE_ROOT)/);
       }
+      const alias = path.join(base, 'alias-to-owned-common');
+      fs.symlinkSync(common, alias, 'dir');
+      const aliasDenied = run(factory, ['status', '--common', alias]);
+      assert.notEqual(aliasDenied.status, 0);
+      assert.match(aliasDenied.stderr, /OIG_COMMON_OUTSIDE_PACKAGE_ROOT/);
+      fs.unlinkSync(alias);
       const before = fs.readdirSync(outside);
       const denied = run(wrapper, [outside]);
       assert.notEqual(denied.status, 0);
