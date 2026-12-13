@@ -94,11 +94,21 @@ function ensureOwnedReleaseDownloadDirectory(backendRoot, version) {
   }
   const updateRoot = path.join(backendRoot, 'updates');
   const versionRoot = path.join(updateRoot, 'v' + version);
+  // Windows can canonicalize runner/temp directory aliases differently in
+  // realpathSync.native. Check actual reparse/symlink entries instead of
+  // rejecting a safe directory based only on textual realpath inequality.
+  if (process.platform === 'win32') {
+    for (let ancestor = path.resolve(backendRoot);; ancestor = path.dirname(ancestor)) {
+      if (fs.lstatSync(ancestor).isSymbolicLink())
+        throw new Error('Untrusted release update directory or redirected owner path.');
+      if (ancestor === path.dirname(ancestor)) break;
+    }
+  }
   for (const [index, directory] of [backendRoot, updateRoot, versionRoot].entries()) {
     if (index > 0 && !fs.existsSync(directory)) fs.mkdirSync(directory, { mode: 0o700 });
     const stat = fs.lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() ||
-        !sameNativePath(fs.realpathSync.native(directory), directory)) {
+        (process.platform !== 'win32' && !sameNativePath(fs.realpathSync.native(directory), directory))) {
       throw new Error('Untrusted release update directory or redirected owner path.');
     }
   }
