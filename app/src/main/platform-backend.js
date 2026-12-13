@@ -5,6 +5,54 @@ const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
 
+// From the reviewed PowerShell 7.5.4 win-x64 archive (archive SHA-256 is
+// separately pinned by prepareWindowsPwsh.js). Never trust a marker alone.
+const PINNED_PWSH_EXE_SHA256 = 'a7ad362b22e0e289772cccf78c7af3b99e32f3084e675392e4a9ffddf380bf05';
+
+function sameNativePath(actual, requested) {
+  const a = path.normalize(actual), b = path.normalize(requested);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function statIdentityEqual(a,b) {
+  return a.dev===b.dev && a.ino===b.ino && a.size===b.size
+    && a.nlink===b.nlink && a.mtimeMs===b.mtimeMs && a.ctimeMs===b.ctimeMs;
+}
+// This is an admission check, not an atomic open-by-handle spawn guarantee.
+// Refuse symlink/junction ancestors, replacement during the read and an
+// executable whose bytes differ from the separately verified build payload.
+function verifiedWindowsPowerShellExecutable(candidate) {
+  try {
+    if(typeof candidate!=='string' || !path.isAbsolute(candidate))return false;
+    const exe=path.resolve(candidate);
+    if(!sameNativePath(exe,candidate) || path.basename(exe).toLowerCase()!=='pwsh.exe')return false;
+    for(let current=exe;;){
+      const stat=fs.lstatSync(current);
+      if(stat.isSymbolicLink())return false;
+      if(current===exe ? (!stat.isFile() || stat.nlink!==1 || stat.size<=0 ||
+        stat.size>16*1024*1024) : !stat.isDirectory())return false;
+      if(!sameNativePath(fs.realpathSync.native(current),current))return false;
+      const parent=path.dirname(current);
+      if(parent===current)break;
+      current=parent;
+    }
+    const before=fs.lstatSync(exe);
+    const fd=fs.openSync(exe,'r');
+    let after;
+    const hash=crypto.createHash('sha256');
+    try {
+      if(!statIdentityEqual(before,fs.fstatSync(fd)))return false;
+      const block=Buffer.allocUnsafe(64*1024);
+      for(let read=0;(read=fs.readSync(fd,block,0,block.length,null))>0;)
+        hash.update(block.subarray(0,read));
+      after=fs.fstatSync(fd);
+    } finally { fs.closeSync(fd); }
+    return statIdentityEqual(before,after)
+      && statIdentityEqual(after,fs.lstatSync(exe))
+      && sameNativePath(fs.realpathSync.native(exe),exe)
+      && hash.digest('hex')===PINNED_PWSH_EXE_SHA256;
+  } catch { return false; }
+}
+
 const WINDOWS_OPENVPN_CONNECT = Object.freeze({
   version: '3.9.0.5008',
   fileName: 'openvpn-connect-3.9.0.5008_signed.msi',
@@ -53,11 +101,13 @@ function copyDir(src, dst) {
 }
 
 class Backend {
-  constructor({ version, resourcesPath, appPath, userData, emit }) {
+  constructor({ version, resourcesPath, appPath, userData, emit, windowsLocalAppDataRoot }) {
     this.version = version || '';
     this.resourcesPath = resourcesPath;
     this.appPath = appPath;
     this.userData = userData;
+    // Native account path by default; isolated fixtures may explicitly provide a root.
+    this.windowsLocalAppDataRoot = windowsLocalAppDataRoot;
     this.emit = emit || (() => {});
     this.platform = process.platform;
     this.backendRoot = null;
@@ -116,14 +166,43 @@ class Backend {
     }
   }
 
+  _windowsLocalAppDataDirectory() {
+    // OS userInfo differs from os.homedir(): it does not first trust
+    // USERPROFILE. Using LOCALAPPDATA directly in a destination path would
+    // allow process environment injection to steer persistent script writes.
+    const nativeProfile=os.userInfo().homedir;
+    if(typeof nativeProfile!=='string' || !path.isAbsolute(nativeProfile))
+      throw new Error('OIG_WINDOWS_NATIVE_PROFILE_UNAVAILABLE');
+    const standardLocal=path.join(nativeProfile,'AppData','Local');
+    const selected=this.windowsLocalAppDataRoot===undefined
+      ? standardLocal : this.windowsLocalAppDataRoot;
+    if(typeof selected!=='string' || !path.isAbsolute(selected)
+      || selected.split(/[\\/]+/).some(part=>part==='.' || part==='..')
+      || !sameNativePath(path.resolve(selected),selected))
+      throw new Error('OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED');
+    if(this.windowsLocalAppDataRoot===undefined) {
+      // Do not silently relocate or overwrite a legacy installation when
+      // Windows has a redirected KnownFolder. A separate native KnownFolder
+      // migration must be reviewed before handling such a profile.
+      const advertised=process.env.LOCALAPPDATA;
+      if(advertised && (!path.isAbsolute(advertised)
+        || !sameNativePath(path.resolve(advertised),standardLocal)))
+        throw new Error('OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW');
+    }
+    return selected;
+  }
+
   async initialize() {
     if (this.platform === 'win32') {
-      const installed = path.join(process.env.LOCALAPPDATA || os.homedir(), 'OpenInternetGateway');
+      const installed = path.join(this._windowsLocalAppDataDirectory(), 'OpenInternetGateway');
       const packaged = path.join(this.resourcesPath, 'backend', 'windows');
       const development = path.join(this.appPath, 'backend', 'windows');
       const resource = fs.existsSync(packaged) ? packaged : development;
       if (fs.existsSync(resource)) {
         fs.mkdirSync(installed, { recursive: true });
+        const ownedRoot=fs.lstatSync(installed);
+        if(!ownedRoot.isDirectory() || ownedRoot.isSymbolicLink())
+          throw new Error('Linked Windows backend installation root denied');
         // Upgrade executable control code on every app release while preserving machine-specific runtime/state/evidence.
         for (const file of ['OpenInternetGateway.ps1','OpenInternetGateway-Menu.ps1','Install.ps1','README.md']) {
           const src = path.join(resource, file);
@@ -206,14 +285,24 @@ class Backend {
     };
   }
 
+  _verifiedPwshExecutable(candidate) {
+    return verifiedWindowsPowerShellExecutable(candidate);
+  }
+
   _windowsPwshPath() {
     if (this.platform !== 'win32') return '';
-    const candidates = [];
-    if (this.resourcesPath) candidates.push(path.join(this.resourcesPath, 'pwsh', 'pwsh.exe'));
-    if (process.env.ProgramFiles) candidates.push(path.join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe'));
-    if (process.env['ProgramFiles(x86)']) candidates.push(path.join(process.env['ProgramFiles(x86)'], 'PowerShell', '7', 'pwsh.exe'));
-    for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) candidates.push(path.join(dir, 'pwsh.exe'));
-    return candidates.find(candidate => { try { return fs.existsSync(candidate); } catch { return false; } }) || '';
+    // A packaged build must never fall back to a possibly writable source
+    // checkout when its bundled executable is missing/modified.
+    const bundled = this.resourcesPath
+      ? path.join(this.resourcesPath, 'pwsh', 'pwsh.exe') : '';
+    if (bundled && this._verifiedPwshExecutable(bundled)) return bundled;
+    // Development uses the separately pinned, prepared vendor payload.
+    // In a packaged process this fallback is disabled even if appPath exists.
+    if (this.appPath && (!this.resourcesPath || process.defaultApp === true)) {
+      const vendor=path.join(this.appPath, 'vendor', 'pwsh', 'pwsh.exe');
+      if(this._verifiedPwshExecutable(vendor))return vendor;
+    }
+    return '';
   }
 
   _requireWindowsPwsh() {
@@ -1236,6 +1325,7 @@ try {
         copyDir(bundledPwshRoot, helperRuntime);
         updatePwsh = path.join(helperRuntime, 'pwsh.exe');
         if (!fs.existsSync(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime is incomplete.');
+        if (!this._verifiedPwshExecutable(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime failed fixed payload integrity check.');
       }
       const pwshArgs = [
         '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',helper,
