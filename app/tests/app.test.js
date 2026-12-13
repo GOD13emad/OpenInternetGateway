@@ -803,6 +803,32 @@ test('Security: release state cannot steer a downloader to an arbitrary URL or v
   } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
 });
 
+test('Security: update download refuses redirected cache before writes',async(t)=>{
+  const Backend=require(path.join(root,'src/main/platform-backend.js'));
+  const tmp=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-cache-owner-'));
+  const external=fs.mkdtempSync(path.join(require('os').tmpdir(),'oig-cache-redirect-'));
+  try {
+    fs.mkdirSync(path.join(tmp,'updates'));
+    try { fs.symlinkSync(external,path.join(tmp,'updates','v2.5.19'),'dir'); }
+    catch(error){if(process.platform==='win32'&&['EPERM','EACCES'].includes(error.code)){t.diagnostic('Windows link permission unavailable');return;}throw error;}
+    const backend=new Backend({version:'2.5.18',resourcesPath:tmp,appPath:tmp,userData:tmp,emit:()=>{}});
+    backend.backendRoot=tmp;backend.platform='win32';
+    const name='OpenInternetGateway-Setup-2.5.19.exe';
+    backend.updateInfo=async()=>({latestVersion:'2.5.19',updateAvailable:true,asset:{
+      name,url:'https://github.com/GOD13emad/OpenInternetGateway/releases/download/v2.5.19/'+name,
+      sha256:'a'.repeat(64)
+    }});
+    let networkCalls=0;
+    backend._downloadWithSha256=async()=>{networkCalls+=1;throw new Error('UNEXPECTED_NETWORK');};
+    await assert.rejects(backend.downloadUpdate(),/Untrusted release update directory/);
+    assert.equal(networkCalls,0);
+    assert.equal(fs.readdirSync(external).length,0);
+  } finally {
+    fs.rmSync(tmp,{recursive:true,force:true});
+    fs.rmSync(external,{recursive:true,force:true});
+  }
+});
+
 test('Security: downloaded updater refuses external paths and redirected version directories',async(t)=>{
   const Backend=require(path.join(root,'src/main/platform-backend.js'));
   const crypto=require('crypto');
