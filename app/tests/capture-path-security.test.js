@@ -24,23 +24,32 @@ test('capture-only writes once, never overwrites and never follows a linked capt
   const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'oig-capture-boundary-'));
   const outside=fs.mkdtempSync(path.join(os.tmpdir(),'oig-capture-external-'));
   try {
-    const options={platform:'linux',home:tmp};
+    const platform=process.platform === 'win32' ? 'win32' : 'linux';
+    const options={platform,home:tmp};
     const file=ownedCaptureLocation(options).file;
     const bytes=Buffer.from([137,80,78,71,13,10,26,10,0,0,0,0]);
     const wrong=path.join(tmp,'other.png');
     assert.throws(()=>writeOwnedCapturePng(wrong,bytes,options),/OIG_CAPTURE_PATH/);
-    assert.equal(fs.existsSync(path.join(tmp,'.local')),false);
+    assert.equal(fs.existsSync(path.join(tmp,platform==='win32'?'AppData':'.local')),false);
     assert.equal(writeOwnedCapturePng(file,bytes,options),file);
     assert.deepEqual(fs.readFileSync(file),bytes);
     assert.throws(()=>writeOwnedCapturePng(file,Buffer.from('OVERWRITE'),options),/EEXIST/);
     assert.deepEqual(fs.readFileSync(file),bytes);
     const other=fs.mkdtempSync(path.join(os.tmpdir(),'oig-capture-link-'));
     try{
-      const linkedOptions={platform:'linux',home:other};
-      fs.symlinkSync(outside,path.join(other,'.local'));
-      assert.throws(()=>writeOwnedCapturePng(ownedCaptureLocation(linkedOptions).file,bytes,linkedOptions),
-        /not an ordinary unlinked directory/);
-      assert.equal(fs.readdirSync(outside).length,0);
+      const linkedOptions={platform,home:other};
+      const link=path.join(other,platform==='win32'?'AppData':'.local');
+      let linkCreated=true;
+      try { fs.symlinkSync(outside,link,'dir'); }
+      catch(error) {
+        if (platform==='win32' && ['EPERM','EACCES'].includes(error.code)) linkCreated=false;
+        else throw error;
+      }
+      if(linkCreated) {
+        assert.throws(()=>writeOwnedCapturePng(ownedCaptureLocation(linkedOptions).file,bytes,linkedOptions),
+          /not an ordinary unlinked directory/);
+        assert.equal(fs.readdirSync(outside).length,0);
+      }
     } finally {fs.rmSync(other,{recursive:true,force:true});}
   } finally {
     fs.rmSync(tmp,{recursive:true,force:true});
