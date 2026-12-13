@@ -25,7 +25,9 @@ def require_owned_common(raw):
     if not isinstance(raw, str) or not raw or "\x00" in raw or len(raw) > 4096:
         raise ValueError("OIG_COMMON_PATH_UNTRUSTED")
     try:
-        requested = Path(raw).resolve(strict=True)
+        # Lexically normalize first; do not stat/resolve a caller-supplied path.
+        # Only the independently trusted package path is ever returned to callers.
+        requested = Path(os.path.abspath(raw))
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError("OIG_COMMON_PATH_UNTRUSTED") from exc
     here = Path(__file__).resolve(strict=True).parent
