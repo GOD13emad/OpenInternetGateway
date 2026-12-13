@@ -1,0 +1,74 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {spawnSync} = require('node:child_process');
+
+test('Linux sandbox helper admits only the caller executable root and safe root-owned helper', {
+  skip: process.platform !== 'linux' && 'Linux proc and Python security fixture'
+}, () => {
+  const source = path.resolve(__dirname, '..', 'backend', 'linux', 'harden_sandbox.py');
+  const script = String.raw`
+import importlib.util, json, os, stat, sys
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('oig_sandbox_security',sys.argv[1])
+m=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+parent='/home/user/OIG-runtime/open-internet-gateway'
+runtime='/home/user/OIG-runtime'
+assert m.trusted_runtime_from_parent(runtime,parent)==runtime
+for raw in ['/tmp/other','',runtime+'/../bad',runtime+'/sub',runtime+'/',runtime+'\\0evil','relative']:
+    assert m.trusted_runtime_from_parent(raw,parent)=='', raw
+assert m.trusted_runtime_from_parent(runtime,parent+' (deleted)')==''
+assert m.trusted_runtime_from_parent(runtime, '/home/user/other/Electron')==''
+valid='/opt/vendor/chrome-sandbox'
+for unsafe in ['/tmp/outside/chrome-sandbox','relative','/usr/../tmp/evil','/etc/cron.d/danger','/opt/not\x00valid']:
+    assert m.admitted_root_helper_path(unsafe)=='', unsafe
+assert m.admitted_root_helper_path(valid)==valid
+
+class FakeStat:
+    def __init__(self,mode,uid=0,gid=0):
+        self.st_mode=mode;self.st_uid=uid;self.st_gid=gid
+
+def fake_stat(path):
+    if path==valid: return FakeStat(stat.S_IFREG|0o4755)
+    return FakeStat(stat.S_IFDIR|0o755)
+
+with patch.object(m.os,'lstat',side_effect=fake_stat):
+    with patch.object(m,'sha256_file',return_value='good'):
+        assert m.verified_root_owned_helper(valid,'good')==valid
+        assert m.verified_root_owned_helper(valid,'wrong')==''
+    def writable(path):
+        if path=='/opt/vendor': return FakeStat(stat.S_IFDIR|0o777)
+        return fake_stat(path)
+    with patch.object(m.os,'lstat',side_effect=writable):
+        with patch.object(m,'sha256_file',return_value='good'):
+            assert m.verified_root_owned_helper(valid,'good')==''
+    def linked(path):
+        if path==valid: return FakeStat(stat.S_IFLNK|0o777)
+        return fake_stat(path)
+    with patch.object(m.os,'lstat',side_effect=linked):
+        with patch.object(m,'sha256_file',return_value='good'):
+            assert m.verified_root_owned_helper(valid,'good')==''
+    with patch.object(m.os,'lstat',side_effect=lambda _: (_ for _ in ()).throw(AssertionError('untrusted path probed'))):
+        assert m.verified_root_owned_helper('/tmp/untrusted','good')==''
+print(json.dumps({'ok':True,'scope':'pure security fixture','privileges_changed':False}))
+`;
+  const r = spawnSync('python3', ['-c', script, source], {encoding:'utf8', timeout:10000});
+  assert.equal(r.status,0,r.stderr||r.stdout);
+  assert.deepEqual(JSON.parse(r.stdout),{ok:true,scope:'pure security fixture',privileges_changed:false});
+});
+
+test('Linux sandbox helper fails closed on a direct external CLI path', {
+  skip: process.platform !== 'linux' && 'Linux proc and Python security fixture'
+}, () => {
+  const source = path.resolve(__dirname, '..', 'backend', 'linux', 'harden_sandbox.py');
+  const r = spawnSync('python3', [source, '/tmp/oig-external-unauthorized'], {
+    encoding:'utf8',timeout:10000,env:{...process.env,OIG_CHROME_SANDBOX:'/tmp/forged-root-helper'}
+  });
+  assert.equal(r.status,0,r.stderr||r.stdout);
+  const result=JSON.parse(r.stdout);
+  assert.equal(result.supported,false);
+  assert.equal(result.hardened,false);
+  assert.equal(result.changed,false);
+  assert.match(result.reason,/Untrusted or absent parent runtime identity/);
+});
