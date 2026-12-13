@@ -166,7 +166,9 @@ def main():
         emit(result)
         return 0
 
-    result["helper"] = helper
+    # Do not serialize an absolute root-owned executable pathname to
+    # stdout/status logs. The caller only needs a success indicator.
+    result["helper"] = "verified-root-owned"
     try:
         if os.path.realpath(local_sandbox) != helper:
             tmp_link = local_sandbox + f".oig-link-{os.getpid()}"
