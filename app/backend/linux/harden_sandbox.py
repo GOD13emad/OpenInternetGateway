@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import stat
 import sys
 
 MARKER = "# OIG sandbox hardening: prefer a compatible root-owned setuid helper."
@@ -36,8 +37,82 @@ def sha256_file(path):
 def emit(result):
     print(json.dumps(result, separators=(",", ":"), sort_keys=True))
 
+def trusted_runtime_from_parent(raw, parent_executable=None):
+    """Use the OS-reported *calling executable*, never an arbitrary CLI root.
+
+    The installed backend helper is copied to user-data, not next to AppRun.
+    On Linux Node/Electron obtains process.execPath from /proc/self/exe; its
+    child observes that same binary at /proc/<ppid>/exe. Permit only the exact
+    directory of the invoking executable, not a symlink or sibling tree.
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw:
+        return ""
+    try:
+        actual_exe = (parent_executable if parent_executable is not None else
+                      os.readlink(f"/proc/{os.getppid()}/exe"))
+        if not actual_exe or not os.path.isabs(actual_exe) or actual_exe.endswith(" (deleted)"):
+            return ""
+        actual_root = os.path.dirname(os.path.abspath(actual_exe))
+        if (not os.path.isabs(raw) or os.path.normpath(raw) != raw or
+                raw != actual_root or os.path.islink(actual_root)):
+            return ""
+        return actual_root
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+
+def admitted_root_helper_path(raw):
+    """Accept configured root-owned helper installations under /opt or /usr.
+
+    Canonical-path permission inspection below is still required before
+    trusting executable bytes. Never probe arbitrary CLI or environment paths.
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw:
+        return ""
+    if not os.path.isabs(raw) or os.path.normpath(raw) != raw:
+        return ""
+    if not any(os.path.commonpath((root, raw)) == root
+               for root in ("/opt", "/usr")):
+        return ""
+    return raw
+
+
+def verified_root_owned_helper(raw, expected_hash):
+    candidate = admitted_root_helper_path(raw)
+    if not candidate:
+        return ""
+    try:
+        # A user-writable ancestor could redirect an apparently root-owned
+        # setuid candidate. Require every component to be root-owned,
+        # non-group/world writable, and *not* a symlink.
+        cursor = candidate
+        while True:
+            info = os.lstat(cursor)
+            if (info.st_uid != 0 or info.st_gid != 0 or
+                    info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode)):
+                return ""
+            if cursor == candidate:
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o7777 != 0o4755:
+                    return ""
+            elif not stat.S_ISDIR(info.st_mode):
+                return ""
+            parent = os.path.dirname(cursor)
+            if parent == cursor:
+                break
+            cursor = parent
+
+        # No privileged operation is performed. Only root can replace a
+        # regular file in the verified root-owned immutable directory chain.
+        if sha256_file(candidate) != expected_hash:
+            return ""
+        return candidate
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+
 def main():
-    runtime = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else ""
+    requested = sys.argv[1] if len(sys.argv) == 2 else ""
+    runtime = trusted_runtime_from_parent(requested)
     result = {
         "supported": False,
         "hardened": False,
@@ -49,7 +124,9 @@ def main():
     app_run = os.path.join(runtime, "AppRun")
     local_sandbox = os.path.join(runtime, "chrome-sandbox")
     if not runtime or not os.path.isfile(app_run) or not os.path.lexists(local_sandbox):
-        result["reason"] = "Packaged Linux runtime files are unavailable."
+        result["reason"] = ("Untrusted or absent parent runtime identity."
+                            if not runtime else
+                            "Packaged Linux runtime files are unavailable.")
         emit(result)
         return 0
 
@@ -74,17 +151,9 @@ def main():
 
     helper = ""
     for candidate in candidates:
-        try:
-            st = os.stat(candidate)
-            mode = st.st_mode & 0o7777
-            if st.st_uid != 0 or st.st_gid != 0 or mode != 0o4755:
-                continue
-            if sha256_file(candidate) != local_hash:
-                continue
-            helper = os.path.realpath(candidate)
+        helper = verified_root_owned_helper(candidate, local_hash)
+        if helper:
             break
-        except Exception:
-            continue
 
     if not helper:
         result["reason"] = "No hash-compatible root-owned setuid Chromium sandbox was found."
