@@ -1219,7 +1219,9 @@ test('Windows backend installer has no dead Install-Launcher reference',()=>{
 test('Windows package bundles verified portable PowerShell 7',()=>{
   const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
   assert.match(pkg.scripts['dist:win'],/prepareWindowsPwsh\.js/);
-  assert.ok(pkg.build.win.fileOptions.extraResources.some(x=>x.from==='vendor/pwsh'&&x.to==='pwsh'));
+  // This reconciliation retains the canonical electron-builder 26 resource schema.
+  assert.ok(Array.isArray(pkg.build.win.extraResources));
+  assert.ok(pkg.build.win.extraResources.some(x=>x.from==='vendor/pwsh'&&x.to==='pwsh'));
   const prep=fs.readFileSync(path.join(root,'tools/prepareWindowsPwsh.js'),'utf8');
   assert.match(prep,/const VERSION = '7\.5\.4'/);
   assert.match(prep,/PowerShell-\$\{VERSION\}-win-x64\.zip/);
