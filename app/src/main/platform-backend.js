@@ -145,23 +145,67 @@ function run(file, args, options = {}) {
   });
 }
 
-function copyDir(src, dst) {
+function copyDir(src, dst, replaceAppOwned = false) {
+  const root=fs.lstatSync(src);
+  if(!root.isDirectory() || root.isSymbolicLink())
+    throw new Error('Untrusted PowerShell helper runtime directory');
   fs.mkdirSync(dst, { recursive: true });
-  for (const item of fs.readdirSync(src, { withFileTypes: true })) {
-    const from = path.join(src, item.name);
-    const to = path.join(dst, item.name);
-    if (item.isDirectory()) copyDir(from, to);
-    else fs.copyFileSync(from, to);
+  const destination=fs.lstatSync(dst);
+  if(!destination.isDirectory() || destination.isSymbolicLink())
+    throw new Error('Linked backend destination directory denied');
+  // Resolve only OS-selected ancestor redirects once. Reject direct source,
+  // destination and descendant junctions rather than guessing that a drive
+  // alias (as on Windows Server hosted runners) is hostile.
+  const canonicalSrc=fs.realpathSync.native(src);
+  const canonicalDst=fs.realpathSync.native(dst);
+  if(!path.isAbsolute(canonicalSrc) || !path.isAbsolute(canonicalDst))
+    throw new Error('Untrusted backend copy root');
+  for (const item of fs.readdirSync(canonicalSrc, { withFileTypes: true })) {
+    const from = path.join(canonicalSrc, item.name);
+    const to = path.join(canonicalDst, item.name);
+    if(!sameNativePath(path.dirname(path.resolve(to)),path.resolve(canonicalDst)))
+      throw new Error('Backend copy destination escaped its directory');
+    if (item.isSymbolicLink()) throw new Error('Linked PowerShell helper entry denied');
+    if (item.isDirectory()) copyDir(from, to, replaceAppOwned);
+    else if (item.isFile()) {
+      const st=fs.lstatSync(from);
+      if(!st.isFile() || st.isSymbolicLink() || st.nlink!==1
+        || !sameNativePath(fs.realpathSync.native(from),path.resolve(from)))
+        throw new Error('Untrusted PowerShell helper file');
+      if(replaceAppOwned) {
+        // Existing app-managed scripts need to be updated on every launch.
+        // Never follow a target link, and atomically replace via a new file.
+        let prior;
+        try{prior=fs.lstatSync(to);}catch(error){if(error.code!=='ENOENT')throw error;}
+        if(prior && (!prior.isFile() || prior.isSymbolicLink() || prior.nlink!==1
+          || !sameNativePath(fs.realpathSync.native(to),path.resolve(to))))
+          throw new Error('Linked or nonregular backend target denied');
+        const staged=path.join(canonicalDst,'.oig-stage-'+crypto.randomBytes(12).toString('hex'));
+        try{
+          fs.copyFileSync(from,staged,fs.constants.COPYFILE_EXCL);
+          if(!statIdentityEqual(st,fs.lstatSync(from)))
+            throw new Error('Backend copy source changed during staging');
+          fs.renameSync(staged,to);
+        } finally {try{fs.unlinkSync(staged);}catch(error){if(error.code!=='ENOENT')throw error;}}
+      } else {
+        // Newly copied updater runtimes remain exclusive; no replacing files.
+        fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL);
+        if(!statIdentityEqual(st,fs.lstatSync(from)))
+          throw new Error('PowerShell helper source changed during copy');
+      }
+    } else throw new Error('Nonregular PowerShell helper entry denied');
   }
 }
 
 class Backend {
-  constructor({ version, resourcesPath, appPath, userData, emit, windowsLocalAppDataRoot }) {
+  constructor({ version, resourcesPath, appPath, userData, emit, windowsLocalAppDataRoot, tempRoot }) {
     this.version = version || '';
     this.resourcesPath = resourcesPath;
     this.appPath = appPath;
     this.userData = userData;
-    // Native account path by default; isolated fixtures may explicitly provide a root.
+    this.tempRoot = tempRoot;
+    // Only the main process supplies this override in isolated test fixtures.
+    // Production obtains the native account profile from the OS, not env.
     this.windowsLocalAppDataRoot = windowsLocalAppDataRoot;
     this.emit = emit || (() => {});
     this.platform = process.platform;
@@ -264,11 +308,11 @@ class Backend {
           if (fs.existsSync(src)) fs.copyFileSync(src, path.join(installed, file));
         }
         const scriptsSrc = path.join(resource, 'scripts');
-        if (fs.existsSync(scriptsSrc)) copyDir(scriptsSrc, path.join(installed, 'scripts'));
+        if (fs.existsSync(scriptsSrc)) copyDir(scriptsSrc, path.join(installed, 'scripts'), true);
         const installedIndex = path.join(installed, 'runtime', 'udp-cache', 'index.json');
         if (!fs.existsSync(installedIndex)) {
           const seedRuntime = path.join(resource, 'runtime', 'udp-cache');
-          if (fs.existsSync(seedRuntime)) copyDir(seedRuntime, path.join(installed, 'runtime', 'udp-cache'));
+          if (fs.existsSync(seedRuntime)) copyDir(seedRuntime, path.join(installed, 'runtime', 'udp-cache'), true);
         }
         const installedMirror = path.join(installed, 'evidence', 'vpngate-mirror-api.csv');
         const seedMirror = path.join(resource, 'evidence', 'vpngate-mirror-api.csv');
@@ -285,10 +329,10 @@ class Backend {
       const resourceLinux = fs.existsSync(packagedLinux) ? packagedLinux : path.join(this.appPath, 'backend', 'linux');
       const resourceCommon = fs.existsSync(packagedCommon) ? packagedCommon : path.join(this.appPath, 'common');
       fs.mkdirSync(stable, { recursive: true });
-      if (fs.existsSync(resourceLinux)) copyDir(resourceLinux, path.join(stable, 'linux'));
+      if (fs.existsSync(resourceLinux)) copyDir(resourceLinux, path.join(stable, 'linux'), true);
       const stableIndex = path.join(stable, 'common', 'runtime', 'udp-cache', 'index.json');
       if (!fs.existsSync(stableIndex) && fs.existsSync(resourceCommon)) {
-        copyDir(resourceCommon, path.join(stable, 'common'));
+        copyDir(resourceCommon, path.join(stable, 'common'), true);
       } else if (fs.existsSync(resourceCommon)) {
         const shippedMirror = path.join(resourceCommon, 'evidence', 'vpngate-mirror-api.csv');
         const stableMirror = path.join(stable, 'common', 'evidence', 'vpngate-mirror-api.csv');
@@ -514,7 +558,14 @@ class Backend {
       "$msi='" + escapedMsi + "'",
       "$msiArgs='/i \"' + $msi + '\" /passive /norestart'",
       "try {",
-      "  $p=Start-Process -FilePath 'msiexec.exe' -Verb RunAs -Wait -PassThru -ArgumentList $msiArgs",
+      // Only a native OS-owned Windows Installer may receive elevation.
+      // PATH and ambient SystemRoot must not choose an executable.
+      "  $system=[Environment]::GetFolderPath([Environment+SpecialFolder]::System)",
+      "  if(-not [string]::Equals([IO.Path]::GetFullPath($system),'C:\\Windows\\System32',[StringComparison]::OrdinalIgnoreCase)){throw 'OIG_SYSTEM_EXEC_ROOT_MISMATCH'}",
+      "  $msiexec='C:\\Windows\\System32\\msiexec.exe'",
+      "  if(-not [IO.File]::Exists($msiexec)){throw 'OIG_SYSTEM_MSIEXEC_UNAVAILABLE'}",
+      "  if(([IO.File]::GetAttributes($msiexec) -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'OIG_SYSTEM_MSIEXEC_REPARSE_DENIED'}",
+      "  $p=Start-Process -FilePath $msiexec -Verb RunAs -Wait -PassThru -ArgumentList $msiArgs",
       "  exit $p.ExitCode",
       "} catch { Write-Error $_.Exception.Message; exit 1223 }"
     ].join(';');
@@ -1259,15 +1310,12 @@ class Backend {
   _selectUpdateAsset(assets, version) {
     const list = Array.isArray(assets) ? assets : [];
     if (this.platform === 'win32') {
-      return list.find(a => a.name === 'OpenInternetGateway-Setup-' + version + '.exe')
-        || list.find(a => /^OpenInternetGateway-Setup-.*\.exe$/i.test(a.name || ''));
+      return list.find(a => a.name === 'OpenInternetGateway-Setup-' + version + '.exe');
     }
     if (this.platform === 'linux') {
       // Automatic Linux updates must remain user-space and never invoke apt/dpkg/sudo.
       // Prefer the AppImage release asset; the DEB remains available for manual/system installs.
-      return list.find(a => a.name === 'OpenInternetGateway-' + version + '-x86_64.AppImage')
-        || list.find(a => /^OpenInternetGateway-.*-x86_64\.AppImage$/i.test(a.name || ''))
-        || list.find(a => /\.AppImage$/i.test(a.name || ''));
+      return list.find(a => a.name === 'OpenInternetGateway-' + version + '-x86_64.AppImage');
     }
     return null;
   }
@@ -1338,8 +1386,79 @@ class Backend {
     }
   }
 
+  // A release/renderer-provided pathname is never a directory authority.
+  // Construct exactly one release-specific destination from a strict version
+  // and the sole supported official platform asset name.
+  _approvedUpdateAssetDestination(version, assetName) {
+    if(typeof version!=='string' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version))
+      throw new Error('UPDATE_VERSION_UNTRUSTED');
+    if(typeof this.backendRoot!=='string' || !path.isAbsolute(this.backendRoot))
+      throw new Error('UPDATE_ROOT_UNAVAILABLE');
+    const exactName=this.platform==='win32'
+      ? 'OpenInternetGateway-Setup-'+version+'.exe'
+      : this.platform==='linux'
+        ? 'OpenInternetGateway-'+version+'-x86_64.AppImage' : '';
+    if(!exactName || assetName!==exactName)
+      throw new Error('UPDATE_ASSET_NAME_UNTRUSTED');
+    return path.join(this.backendRoot,'updates','v'+version,exactName);
+  }
+
   _updateResultPath(version) {
     return path.join(this.backendRoot, 'updates', 'v' + String(version || 'unknown'), 'apply-result.json');
+  }
+
+  _isolatedWindowsUpdaterRuntimeRoot() {
+    // This root comes from Electron app.getPath('temp'), not downloaded asset
+    // metadata, process.env.LOCALAPPDATA or the backend's persisted state.
+    if(this.platform!=='win32' || typeof this.tempRoot!=='string'
+      || !path.isAbsolute(this.tempRoot))
+      throw new Error('OIG_UPDATER_TEMP_ROOT_UNAVAILABLE');
+    const nativeTemp=path.resolve(this.tempRoot);
+    if(!sameNativePath(nativeTemp,this.tempRoot))
+      throw new Error('OIG_UPDATER_TEMP_ROOT_NONCANONICAL');
+    const selected=fs.lstatSync(nativeTemp);
+    if(!selected.isDirectory() || selected.isSymbolicLink())
+      throw new Error('OIG_UPDATER_TEMP_REPARSE_DENIED');
+    // Electron selects Temp; resolve legitimate operating-system junction
+    // ancestors to their native destination, never accept a linked Temp entry.
+    const canonicalTemp=fs.realpathSync.native(nativeTemp);
+    const root=path.join(canonicalTemp,'OpenInternetGateway-Updater');
+    try{fs.mkdirSync(root);}catch(error){if(error.code!=='EEXIST')throw error;}
+    const stat=fs.lstatSync(root);
+    if(!stat.isDirectory() || stat.isSymbolicLink()
+      || !sameNativePath(fs.realpathSync.native(root),path.resolve(root)))
+      throw new Error('OIG_UPDATER_ROOT_ALIAS_DENIED');
+    return root;
+  }
+
+  _prepareIsolatedWindowsUpdaterDirectory(root) {
+    // Safe replacement only for a prior OIG staging directory with an
+    // explicit ownership marker. Never erase an unrelated Temp folder.
+    const dest=path.join(root,'pwsh-helper');
+    const marker=path.join(dest,'.oig-temporary-updater-owner.json');
+    let existing;
+    try{existing=fs.lstatSync(dest);}catch(error){
+      if(error.code!=='ENOENT')throw error;
+    }
+    if(existing){
+      if(!existing.isDirectory() || existing.isSymbolicLink()
+        || !sameNativePath(fs.realpathSync.native(dest),path.resolve(dest)))
+        throw new Error('OIG_UPDATER_EXISTING_HELPER_UNTRUSTED');
+      const mark=fs.lstatSync(marker);
+      if(!mark.isFile() || mark.isSymbolicLink() || mark.nlink!==1 || mark.size>1024)
+        throw new Error('OIG_UPDATER_EXISTING_MARKER_UNTRUSTED');
+      const prior=JSON.parse(fs.readFileSync(marker,'utf8'));
+      if(prior?.owner!=='OpenInternetGateway-Updater' || prior?.schema!==1
+        || prior?.pwshSha256!==PINNED_PWSH_EXE_SHA256)
+        throw new Error('OIG_UPDATER_EXISTING_MARKER_MISMATCH');
+      fs.rmSync(dest,{recursive:true,force:false});
+    }
+    fs.mkdirSync(dest);
+    fs.writeFileSync(marker,JSON.stringify({
+      owner:'OpenInternetGateway-Updater',schema:1,
+      pwshSha256:PINNED_PWSH_EXE_SHA256
+    }),{flag:'wx',mode:0o600});
+    return dest;
   }
 
   _windowsPerUserExecutable() {
@@ -1444,8 +1563,8 @@ try {
         && !relativePwsh.startsWith('..')
         && !path.isAbsolute(relativePwsh);
       if (pwshIsBundled) {
-        const helperRuntime = path.join(updateDir, 'pwsh-helper');
-        fs.rmSync(helperRuntime, { recursive: true, force: true });
+        const trustedStagingRoot=this._isolatedWindowsUpdaterRuntimeRoot();
+        const helperRuntime=this._prepareIsolatedWindowsUpdaterDirectory(trustedStagingRoot);
         copyDir(bundledPwshRoot, helperRuntime);
         updatePwsh = path.join(helperRuntime, 'pwsh.exe');
         if (!fs.existsSync(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime is incomplete.');
