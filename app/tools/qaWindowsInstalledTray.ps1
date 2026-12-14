@@ -30,9 +30,10 @@ public static class OigHostedWindow {
 '@
 $null = New-Item -ItemType Directory -Force -Path $ScratchRoot
 $roaming = Join-Path $ScratchRoot 'Roaming'
-$local = Join-Path $ScratchRoot 'Local'
-$null = New-Item -ItemType Directory -Force -Path $roaming,$local
-$envs = @{ APPDATA=$roaming; LOCALAPPDATA=$local }
+$null = New-Item -ItemType Directory -Force -Path $roaming
+# Isolate Chromium's roaming profile but use real OS user LocalAppData;
+# this is an ephemeral GitHub-hosted runner, never the owner's desktop.
+$envs = @{ APPDATA=$roaming }
 function Start-Isolated([string]$arguments) {
   $startInfo = [Diagnostics.ProcessStartInfo]::new()
   $startInfo.FileName = $InstalledExe

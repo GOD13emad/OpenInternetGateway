@@ -69,8 +69,9 @@ jobs:
           }
           Write-Host "NSIS user-level silent install and installed payload PASS (disposable runner)"
           # Exercise the NSIS-INSTALLED executable, not win-unpacked or source.
-          # Capture-only redirects backend state and suppresses tray/autostart;
-          # it does not activate, disconnect or install any VPN.
+          # Capture-only isolates Chromium into disposable RUNNER_TEMP, while
+          # backend uses the OS-native LocalAppData for this disposable account.
+          # Never spoof LOCALAPPDATA to bypass the production path custody gate.
           $captureRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
           $frame = Join-Path $captureRoot 'dashboard.png'
           New-Item -ItemType Directory -Path $captureRoot -Force | Out-Null
@@ -82,7 +83,6 @@ jobs:
           $startInfo.Environment['OIG_CAPTURE_ROOT'] = $captureRoot
           $startInfo.Environment['OIG_CAPTURE_PATH'] = $frame
           $startInfo.Environment['APPDATA'] = Join-Path $captureRoot 'Roaming'
-          $startInfo.Environment['LOCALAPPDATA'] = Join-Path $captureRoot 'Local'
           $appProcess = [System.Diagnostics.Process]::Start($startInfo)
           if ($null -eq $appProcess) { throw 'Installed dashboard process did not start' }
           try {

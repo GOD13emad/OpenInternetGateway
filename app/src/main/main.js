@@ -249,6 +249,8 @@ app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
       resourcesPath: process.resourcesPath,
       appPath: app.getAppPath(),
       userData: app.getPath('userData'),
+      // OS-selected ephemeral staging for a copied updater runtime, separate from persistent backend state.
+      tempRoot: app.getPath('temp'),
       emit: (payload) => {
         if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
           mainWindow.webContents.send('gateway:event', payload);
