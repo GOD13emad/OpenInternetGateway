@@ -14,6 +14,36 @@ SEEDS = [
 
 COUNTRY_PRIORITY = ["JP","KR","US","SG","TH","VN","FR","DE","NL","GB","CA","AU","PT","RU"]
 
+
+def require_owned_common(raw):
+    """Admit only the package-owned common directory, not an arbitrary CLI path.
+
+    The app repository places common beside backend/; native installations put
+    common inside the installed backend root. Keep both trusted layouts, while
+    refusing a symlinked common root and any other resolved destination.
+    """
+    if not isinstance(raw, str) or not raw or "\x00" in raw or len(raw) > 4096:
+        raise ValueError("OIG_COMMON_PATH_UNTRUSTED")
+    try:
+        # Lexically normalize first; do not stat/resolve a caller-supplied path.
+        # Only the independently trusted package path is ever returned to callers.
+        requested = Path(os.path.abspath(raw))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("OIG_COMMON_PATH_UNTRUSTED") from exc
+    here = Path(__file__).resolve(strict=True).parent
+    allowed = (here.parent / "common", here.parent.parent / "common")
+    for candidate in allowed:
+        try:
+            if candidate.is_symlink() or not candidate.is_dir():
+                continue
+            trusted = candidate.resolve(strict=True)
+            if candidate == trusted and requested == trusted:
+                return trusted
+        except (OSError, RuntimeError, ValueError):
+            continue
+    raise ValueError("OIG_COMMON_OUTSIDE_PACKAGE_ROOT")
+
+
 def now():
     return dt.datetime.now().astimezone().isoformat()
 
@@ -415,7 +445,7 @@ def main():
     ap.add_argument("--observed-ip",default="")
     ap.add_argument("--country",default="")
     args=ap.parse_args()
-    common=Path(args.common).resolve()
+    common=require_owned_common(args.common)
     evidence=common/"evidence"
     evidence.mkdir(parents=True,exist_ok=True)
     lock=common/"runtime"/"config-factory"/"factory.lock"

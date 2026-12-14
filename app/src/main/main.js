@@ -3,6 +3,8 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const Backend = require('./platform-backend');
+const { trustedReleaseUrl } = require('./release-url');
+const { writeOwnedCapturePng } = require('./capture-path');
 
 let mainWindow;
 let tray;
@@ -49,12 +51,12 @@ function createWindow({ showWhenReady = !startInBackground } = {}) {
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.once('ready-to-show', () => {
     if (showWhenReady && !app.isQuitting && isLiveWindow(win)) win.show();
-    if (process.env.OIG_CAPTURE_PATH && isLiveWindow(win)) {
+    if (process.env.OIG_CAPTURE_ONLY === '1' && process.env.OIG_CAPTURE_PATH && isLiveWindow(win)) {
       setTimeout(async () => {
         try {
           if (!isLiveWindow(win) || win.webContents.isDestroyed()) return;
           const image = await win.webContents.capturePage();
-          fs.writeFileSync(process.env.OIG_CAPTURE_PATH, image.toPNG());
+          writeOwnedCapturePng(process.env.OIG_CAPTURE_PATH, image.toPNG());
         } finally {
           if (process.env.OIG_CAPTURE_ONLY === '1') {
             // Capture-only has no managed tunnel, and must exit without
@@ -162,8 +164,9 @@ function registerIpc() {
   ipcMain.handle('gateway:openRelease', async () => {
     let url = 'https://github.com/GOD13emad/OpenInternetGateway/releases/latest';
     try { url = (await backend.updateInfo(false)).releaseUrl || url; } catch {}
-    await shell.openExternal(url);
-    return { ok: true, url };
+    const openedUrl = trustedReleaseUrl(url);
+    await shell.openExternal(openedUrl);
+    return { ok: true, url: openedUrl };
   });
   ipcMain.handle('gateway:setTheme', (_e, theme) => {
     nativeTheme.themeSource = ['light', 'dark', 'system'].includes(theme) ? theme : 'system';

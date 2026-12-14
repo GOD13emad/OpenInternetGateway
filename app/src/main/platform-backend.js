@@ -1,9 +1,57 @@
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
+
+// From the reviewed PowerShell 7.5.4 win-x64 archive (archive SHA-256 is
+// separately pinned by prepareWindowsPwsh.js). Never trust a marker alone.
+const PINNED_PWSH_EXE_SHA256 = 'a7ad362b22e0e289772cccf78c7af3b99e32f3084e675392e4a9ffddf380bf05';
+
+function sameNativePath(actual, requested) {
+  const a = path.normalize(actual), b = path.normalize(requested);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function statIdentityEqual(a,b) {
+  return a.dev===b.dev && a.ino===b.ino && a.size===b.size
+    && a.nlink===b.nlink && a.mtimeMs===b.mtimeMs && a.ctimeMs===b.ctimeMs;
+}
+// This is an admission check, not an atomic open-by-handle spawn guarantee.
+// Refuse symlink/junction ancestors, replacement during the read and an
+// executable whose bytes differ from the separately verified build payload.
+function verifiedWindowsPowerShellExecutable(candidate) {
+  try {
+    if(typeof candidate!=='string' || !path.isAbsolute(candidate))return false;
+    const exe=path.resolve(candidate);
+    if(!sameNativePath(exe,candidate) || path.basename(exe).toLowerCase()!=='pwsh.exe')return false;
+    for(let current=exe;;){
+      const stat=fs.lstatSync(current);
+      if(stat.isSymbolicLink())return false;
+      if(current===exe ? (!stat.isFile() || stat.nlink!==1 || stat.size<=0 ||
+        stat.size>16*1024*1024) : !stat.isDirectory())return false;
+      if(!sameNativePath(fs.realpathSync.native(current),current))return false;
+      const parent=path.dirname(current);
+      if(parent===current)break;
+      current=parent;
+    }
+    const before=fs.lstatSync(exe);
+    const fd=fs.openSync(exe,'r');
+    let after;
+    const hash=crypto.createHash('sha256');
+    try {
+      if(!statIdentityEqual(before,fs.fstatSync(fd)))return false;
+      const block=Buffer.allocUnsafe(64*1024);
+      for(let read=0;(read=fs.readSync(fd,block,0,block.length,null))>0;)
+        hash.update(block.subarray(0,read));
+      after=fs.fstatSync(fd);
+    } finally { fs.closeSync(fd); }
+    return statIdentityEqual(before,after)
+      && statIdentityEqual(after,fs.lstatSync(exe))
+      && sameNativePath(fs.realpathSync.native(exe),exe)
+      && hash.digest('hex')===PINNED_PWSH_EXE_SHA256;
+  } catch { return false; }
+}
 
 const WINDOWS_OPENVPN_CONNECT = Object.freeze({
   version: '3.9.0.5008',
@@ -11,6 +59,61 @@ const WINDOWS_OPENVPN_CONNECT = Object.freeze({
   url: 'https://swupdate.openvpn.net/downloads/connect/openvpn-connect-3.9.0.5008_signed.msi',
   sha256: '31347812dd37dbbb69bc47de842eb179827266e9dfb45e7f6ce10c5d71a5bad6'
 });
+
+// Strict data admission at the boundary between downloaded/local state and OS processes.
+function checkedSha256(value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/i.test(value)) {
+    throw new Error('SHA-256 must contain exactly 64 hexadecimal digits.');
+  }
+  return value.toLowerCase();
+}
+
+function checkedReleaseVersion(value) {
+  if (typeof value !== 'string' || value.length > 64 ||
+      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/.test(value)) {
+    throw new Error('Untrusted release version format; refusing update.');
+  }
+  return value;
+}
+
+function officialReleaseAssetUrl(version, assetName, receivedUrl) {
+  const expected = 'https://github.com/GOD13emad/OpenInternetGateway/releases/download/v'
+    + version + '/' + assetName;
+  if (typeof receivedUrl !== 'string' || receivedUrl !== expected) {
+    throw new Error('Untrusted GitHub release asset URL; refusing external command.');
+  }
+  return expected;
+}
+
+// The update cache is user-local but is still a process-input boundary:
+// reject symlink/junction redirection *before* the downloader writes a partial.
+function ensureOwnedReleaseDownloadDirectory(backendRoot, version) {
+  if (typeof backendRoot !== 'string' || !path.isAbsolute(backendRoot) ||
+      !sameNativePath(path.resolve(backendRoot), backendRoot)) {
+    throw new Error('Invalid owned backend root for the release cache.');
+  }
+  const updateRoot = path.join(backendRoot, 'updates');
+  const versionRoot = path.join(updateRoot, 'v' + version);
+  // Windows can canonicalize runner/temp directory aliases differently in
+  // realpathSync.native. Check actual reparse/symlink entries instead of
+  // rejecting a safe directory based only on textual realpath inequality.
+  if (process.platform === 'win32') {
+    for (let ancestor = path.resolve(backendRoot);; ancestor = path.dirname(ancestor)) {
+      if (fs.lstatSync(ancestor).isSymbolicLink())
+        throw new Error('Untrusted release update directory or redirected owner path.');
+      if (ancestor === path.dirname(ancestor)) break;
+    }
+  }
+  for (const [index, directory] of [backendRoot, updateRoot, versionRoot].entries()) {
+    if (index > 0 && !fs.existsSync(directory)) fs.mkdirSync(directory, { mode: 0o700 });
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() ||
+        (process.platform !== 'win32' && !sameNativePath(fs.realpathSync.native(directory), directory))) {
+      throw new Error('Untrusted release update directory or redirected owner path.');
+    }
+  }
+  return versionRoot;
+}
 
 function stripAnsi(value) {
   return String(value || '').replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, '');
@@ -53,11 +156,13 @@ function copyDir(src, dst) {
 }
 
 class Backend {
-  constructor({ version, resourcesPath, appPath, userData, emit }) {
+  constructor({ version, resourcesPath, appPath, userData, emit, windowsLocalAppDataRoot }) {
     this.version = version || '';
     this.resourcesPath = resourcesPath;
     this.appPath = appPath;
     this.userData = userData;
+    // Native account path by default; isolated fixtures may explicitly provide a root.
+    this.windowsLocalAppDataRoot = windowsLocalAppDataRoot;
     this.emit = emit || (() => {});
     this.platform = process.platform;
     this.backendRoot = null;
@@ -83,7 +188,7 @@ class Backend {
       return { ...base, runtimeRoot };
     }
     try {
-      const r = await run('python3', [helperScript, runtimeRoot], { timeout: 10000 });
+      const r = await run('python3', [helperScript], { timeout: 10000 });
       const parsed = JSON.parse(String(r.stdout || '{}').trim() || '{}');
       let currentProcessNoSandbox = false;
       try {
@@ -116,14 +221,43 @@ class Backend {
     }
   }
 
+  _windowsLocalAppDataDirectory() {
+    // OS userInfo differs from os.homedir(): it does not first trust
+    // USERPROFILE. Using LOCALAPPDATA directly in a destination path would
+    // allow process environment injection to steer persistent script writes.
+    const nativeProfile=os.userInfo().homedir;
+    if(typeof nativeProfile!=='string' || !path.isAbsolute(nativeProfile))
+      throw new Error('OIG_WINDOWS_NATIVE_PROFILE_UNAVAILABLE');
+    const standardLocal=path.join(nativeProfile,'AppData','Local');
+    const selected=this.windowsLocalAppDataRoot===undefined
+      ? standardLocal : this.windowsLocalAppDataRoot;
+    if(typeof selected!=='string' || !path.isAbsolute(selected)
+      || selected.split(/[\\/]+/).some(part=>part==='.' || part==='..')
+      || !sameNativePath(path.resolve(selected),selected))
+      throw new Error('OIG_WINDOWS_LOCALAPPDATA_ROOT_UNTRUSTED');
+    if(this.windowsLocalAppDataRoot===undefined) {
+      // Do not silently relocate or overwrite a legacy installation when
+      // Windows has a redirected KnownFolder. A separate native KnownFolder
+      // migration must be reviewed before handling such a profile.
+      const advertised=process.env.LOCALAPPDATA;
+      if(advertised && (!path.isAbsolute(advertised)
+        || !sameNativePath(path.resolve(advertised),standardLocal)))
+        throw new Error('OIG_WINDOWS_LOCALAPPDATA_REDIRECT_REQUIRES_REVIEW');
+    }
+    return selected;
+  }
+
   async initialize() {
     if (this.platform === 'win32') {
-      const installed = path.join(process.env.LOCALAPPDATA || os.homedir(), 'OpenInternetGateway');
+      const installed = path.join(this._windowsLocalAppDataDirectory(), 'OpenInternetGateway');
       const packaged = path.join(this.resourcesPath, 'backend', 'windows');
       const development = path.join(this.appPath, 'backend', 'windows');
       const resource = fs.existsSync(packaged) ? packaged : development;
       if (fs.existsSync(resource)) {
         fs.mkdirSync(installed, { recursive: true });
+        const ownedRoot=fs.lstatSync(installed);
+        if(!ownedRoot.isDirectory() || ownedRoot.isSymbolicLink())
+          throw new Error('Linked Windows backend installation root denied');
         // Upgrade executable control code on every app release while preserving machine-specific runtime/state/evidence.
         for (const file of ['OpenInternetGateway.ps1','OpenInternetGateway-Menu.ps1','Install.ps1','README.md']) {
           const src = path.join(resource, file);
@@ -206,14 +340,24 @@ class Backend {
     };
   }
 
+  _verifiedPwshExecutable(candidate) {
+    return verifiedWindowsPowerShellExecutable(candidate);
+  }
+
   _windowsPwshPath() {
     if (this.platform !== 'win32') return '';
-    const candidates = [];
-    if (this.resourcesPath) candidates.push(path.join(this.resourcesPath, 'pwsh', 'pwsh.exe'));
-    if (process.env.ProgramFiles) candidates.push(path.join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe'));
-    if (process.env['ProgramFiles(x86)']) candidates.push(path.join(process.env['ProgramFiles(x86)'], 'PowerShell', '7', 'pwsh.exe'));
-    for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) candidates.push(path.join(dir, 'pwsh.exe'));
-    return candidates.find(candidate => { try { return fs.existsSync(candidate); } catch { return false; } }) || '';
+    // A packaged build must never fall back to a possibly writable source
+    // checkout when its bundled executable is missing/modified.
+    const bundled = this.resourcesPath
+      ? path.join(this.resourcesPath, 'pwsh', 'pwsh.exe') : '';
+    if (bundled && this._verifiedPwshExecutable(bundled)) return bundled;
+    // Development uses the separately pinned, prepared vendor payload.
+    // In a packaged process this fallback is disabled even if appPath exists.
+    if (this.appPath && (!this.resourcesPath || process.defaultApp === true)) {
+      const vendor=path.join(this.appPath, 'vendor', 'pwsh', 'pwsh.exe');
+      if(this._verifiedPwshExecutable(vendor))return vendor;
+    }
+    return '';
   }
 
   _requireWindowsPwsh() {
@@ -222,8 +366,42 @@ class Backend {
     return pwsh;
   }
 
+  _nativeWindowsProgramFilesDirectory() {
+    if (this.platform !== 'win32' || process.platform !== 'win32') return '';
+    if (this._cachedWindowsProgramFiles) return this._cachedWindowsProgramFiles;
+    // Windows Known Folder is an OS API, unlike the attacker-overridable
+    // ProgramFiles and SystemDrive environment variables.
+    // Use only the already SHA-pinned, packaged PowerShell; never PATH lookup.
+    const pwsh = this._windowsPwshPath();
+    if (!pwsh) return '';
+    try {
+      const probe = spawnSync(pwsh, [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        '[System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ProgramFiles)'
+      ], {
+        encoding: 'utf8', windowsHide: true, shell: false,
+        timeout: 8000, maxBuffer: 8192
+      });
+      if (probe.error || probe.status !== 0) return '';
+      const dir = String(probe.stdout || '').trim();
+      if (!dir || /[\r\n\0]/.test(dir) || !path.isAbsolute(dir) ||
+          !sameNativePath(path.resolve(dir), dir)) return '';
+      for (let current = dir;;) {
+        const stat = fs.lstatSync(current);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) return '';
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+      this._cachedWindowsProgramFiles = dir;
+      return dir;
+    } catch { return ''; }
+  }
+
   _windowsConnectorPath() {
-    return path.join(process.env.ProgramFiles || 'C:\\Program Files', 'OpenVPN Connect', 'ovpnconnector.exe');
+    const nativeProgramFiles = this._nativeWindowsProgramFilesDirectory();
+    return nativeProgramFiles
+      ? path.join(nativeProgramFiles, 'OpenVPN Connect', 'ovpnconnector.exe') : '';
   }
 
   _windowsPrerequisiteStatus() {
@@ -305,6 +483,9 @@ class Backend {
 
   async _ensureWindowsConnector() {
     const connector = this._windowsConnectorPath();
+    if (!connector) throw new Error(
+      'Native Windows Program Files Known Folder is unavailable; a verified packaged PowerShell runtime is required.'
+    );
     if (fs.existsSync(connector)) return { ready: true, installed: false, path: connector };
     const dir = path.join(this.backendRoot, 'updates', 'prerequisites');
     const msi = path.join(dir, WINDOWS_OPENVPN_CONNECT.fileName);
@@ -528,14 +709,15 @@ class Backend {
   }
 
   async connectProfile(sha256) {
-    const wanted = String(sha256 || '').toLowerCase();
-    if (!wanted) throw new Error('Profile SHA-256 is required.');
+    if (!sha256) throw new Error('Profile SHA-256 is required.');
+    const wanted = checkedSha256(String(sha256));
     const list = await this.profiles();
     const profile = list.profiles.find(p => p.sha256 === wanted);
     if (!profile) throw new Error('Selected profile is no longer in the active config pool.');
     if (profile.quarantined) throw new Error('Selected profile is quarantined after repeated failures.');
     const previousActive = list.profiles.find(p => p.active);
-    const previousSha = String(previousActive?.sha256 || list.preferredSha || '').toLowerCase();
+    const previousShaRaw = String(previousActive?.sha256 || list.preferredSha || '').toLowerCase();
+    const previousSha = /^[0-9a-f]{64}$/.test(previousShaRaw) ? previousShaRaw : '';
     const previousProfile = previousActive || list.profiles.find(p => String(p.sha256 || '').toLowerCase() === previousSha);
     const preferredPath = path.join(this.backendRoot, 'state', 'preferred-profile.json');
     const savePreferred = () => this._writeJson(preferredPath, {
@@ -548,6 +730,7 @@ class Backend {
 
     const request = path.join(this.backendRoot, 'state', 'exact-profile.request');
     const requestExact = async (sha, country, host) => {
+      sha = checkedSha256(sha);
       // Both Windows and Linux receive the selected SHA explicitly. Legacy
       // request files are removed so an old/stale exact request can never
       // affect a later app session.
@@ -1098,8 +1281,9 @@ class Backend {
     }
 
     const release = await this._githubJson('https://api.github.com/repos/GOD13emad/OpenInternetGateway/releases/latest');
-    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
-    if (!latestVersion) throw new Error('GitHub latest release did not contain a version tag.');
+    const rawVersion = String(release.tag_name || '').replace(/^v/i, '');
+    if (!rawVersion) throw new Error('GitHub latest release did not contain a version tag.');
+    const latestVersion = checkedReleaseVersion(rawVersion);
     const asset = this._selectUpdateAsset(release.assets, latestVersion);
     const sums = (release.assets || []).find(a => a.name === 'SHA256SUMS.txt');
     const comparison = this._compareVersions(this.version, latestVersion);
@@ -1166,9 +1350,38 @@ class Backend {
     if (!downloaded?.path || !downloaded?.info?.latestVersion || !downloaded?.sha256) {
       throw new Error('Verified update payload is incomplete; refusing to launch an update.');
     }
-    const version = String(downloaded.info.latestVersion);
-    const expectedSha = String(downloaded.sha256).toLowerCase();
-    const updateDir = path.dirname(downloaded.path);
+    const version = checkedReleaseVersion(downloaded.info.latestVersion);
+    const expectedSha = checkedSha256(downloaded.sha256);
+    const expectedName = this.platform === 'win32'
+      ? 'OpenInternetGateway-Setup-' + version + '.exe'
+      : this.platform === 'linux'
+        ? 'OpenInternetGateway-' + version + '-x86_64.AppImage' : '';
+    if (!expectedName || downloaded.info.asset?.name !== expectedName ||
+        checkedSha256(downloaded.info.asset.sha256) !== expectedSha) {
+      throw new Error('Update asset identity or checksum is not trusted.');
+    }
+    const expectedPath = path.join(this.backendRoot, 'updates', 'v' + version, expectedName);
+    if (typeof downloaded.path !== 'string' ||
+        !sameNativePath(path.resolve(downloaded.path), path.resolve(expectedPath))) {
+      throw new Error('Update payload escaped its exact versioned download directory.');
+    }
+    // Refuse redirected payloads or directories, including a Windows junction in
+    // the per-user update tree. Inspect before any helper files are written.
+    const boundary = path.resolve(this.backendRoot);
+    for (let cursor = expectedPath;; cursor = path.dirname(cursor)) {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink() || (cursor === expectedPath ? !st.isFile() : !st.isDirectory())) {
+        throw new Error('Untrusted update payload path or redirected directory.');
+      }
+      if (sameNativePath(cursor, boundary)) break;
+      if (cursor === path.dirname(cursor) || !path.resolve(cursor).startsWith(boundary + path.sep)) {
+        throw new Error('Update path is outside the owned backend root.');
+      }
+    }
+    if (this._sha256File(expectedPath).toLowerCase() !== expectedSha) {
+      throw new Error('Update payload changed after checksum verification.');
+    }
+    const updateDir = path.dirname(expectedPath);
     const resultFile = this._updateResultPath(version);
     fs.mkdirSync(updateDir, { recursive: true });
 
@@ -1236,6 +1449,7 @@ try {
         copyDir(bundledPwshRoot, helperRuntime);
         updatePwsh = path.join(helperRuntime, 'pwsh.exe');
         if (!fs.existsSync(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime is incomplete.');
+        if (!this._verifiedPwshExecutable(updatePwsh)) throw new Error('Copied Windows update PowerShell runtime failed fixed payload integrity check.');
       }
       const pwshArgs = [
         '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',helper,
@@ -1378,28 +1592,46 @@ exit 0
   async downloadUpdate() {
     const info = await this.updateInfo(true);
     if (!info.asset?.url || !info.asset?.name) throw new Error('No compatible update asset was published for this platform.');
+    const version = checkedReleaseVersion(info.latestVersion);
+    const expectedName = this.platform === 'win32'
+      ? 'OpenInternetGateway-Setup-' + version + '.exe'
+      : this.platform === 'linux'
+        ? 'OpenInternetGateway-' + version + '-x86_64.AppImage' : '';
+    if (!expectedName || info.asset.name !== expectedName) {
+      throw new Error('Release asset name is not the exact expected versioned payload.');
+    }
+    const verifiedUrl = officialReleaseAssetUrl(version, expectedName, info.asset.url);
     if (!info.updateAvailable) {
       return { ok: true, alreadyCurrent: true, info, path: null };
     }
     if (!info.asset.sha256) throw new Error('GitHub release asset has no SHA-256 digest; refusing an unverifiable update.');
+    const verifiedSha = checkedSha256(info.asset.sha256);
 
     if (info.checksumsUrl) {
-      const sums = await this._curlText(info.checksumsUrl, 20);
+      const checksumsUrl = officialReleaseAssetUrl(version, 'SHA256SUMS.txt', info.checksumsUrl);
+      const sums = await this._curlText(checksumsUrl, 20);
       const line = sums.split(/\r?\n/).find(x => x.trim().endsWith('  ' + info.asset.name));
       if (!line) throw new Error('Published SHA256SUMS does not include the selected update asset.');
       const checksum = line.trim().split(/\s+/)[0].toLowerCase();
-      if (checksum !== info.asset.sha256) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
+      if (checksum !== verifiedSha) throw new Error('GitHub digest and SHA256SUMS disagree; update refused.');
     }
 
-    const destination = path.join(this.backendRoot, 'updates', 'v' + info.latestVersion, info.asset.name);
-    if (fs.existsSync(destination)) {
+    const destination = path.join(ensureOwnedReleaseDownloadDirectory(this.backendRoot, version), expectedName);
+    let existingStat = null;
+    try { existingStat = fs.lstatSync(destination); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (existingStat && (!existingStat.isFile() || existingStat.isSymbolicLink() ||
+        !sameNativePath(fs.realpathSync.native(destination), destination))) {
+      throw new Error('Untrusted cached update payload path.');
+    }
+    if (existingStat) {
       const existing = crypto.createHash('sha256').update(fs.readFileSync(destination)).digest('hex').toLowerCase();
-      if (existing === info.asset.sha256) return { ok: true, cached: true, info, path: destination, sha256: existing };
+      if (existing === verifiedSha) return { ok: true, cached: true, info, path: destination, sha256: existing };
       try { fs.unlinkSync(destination); } catch {}
     }
 
-    const downloaded = await this._downloadWithSha256(info.asset.url, destination);
-    if (downloaded.sha256 !== info.asset.sha256) {
+    const downloaded = await this._downloadWithSha256(verifiedUrl, destination);
+    if (downloaded.sha256 !== verifiedSha) {
       try { fs.unlinkSync(destination); } catch {}
       throw new Error('Downloaded update SHA-256 does not match the published GitHub release digest.');
     }
