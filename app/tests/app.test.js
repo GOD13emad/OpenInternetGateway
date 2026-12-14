@@ -1100,7 +1100,11 @@ test('Windows first-connect OpenVPN prerequisite is pinned, verified and install
   const ensure=backend.slice(backend.indexOf('async _ensureWindowsConnector'),backend.indexOf('async _ensureWindowsRuntimePrerequisites'));
   assert.match(ensure,/downloaded\.sha256/);
   assert.match(ensure,/WINDOWS_OPENVPN_CONNECT\.sha256/);
-  assert.match(ensure,/Start-Process -FilePath 'msiexec\.exe' -Verb RunAs -Wait -PassThru/);
+  assert.match(ensure,/Start-Process -FilePath \$msiexec -Verb RunAs -Wait -PassThru/);
+  assert.match(ensure,/OIG_SYSTEM_EXEC_ROOT_MISMATCH/);
+  assert.match(ensure,/OIG_SYSTEM_MSIEXEC_UNAVAILABLE/);
+  assert.match(ensure,/OIG_SYSTEM_MSIEXEC_REPARSE_DENIED/);
+  assert.doesNotMatch(ensure,/Start-Process -FilePath 'msiexec\.exe'/);
   assert.match(ensure,/\$msi='" \+ escapedMsi \+ "'/);
   assert.match(ensure,/\$msiArgs='\/i \\"' \+ \$msi \+ '\\" \/passive \/norestart'/);
   assert.match(ensure,/ArgumentList \$msiArgs/);
