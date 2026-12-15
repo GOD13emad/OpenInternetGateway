@@ -42,10 +42,10 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
       - run: npm test
-      # PR installers are disposable QA artifacts, not update-feed or release assets.
+      # All build.yml installers are disposable CI artifacts, never release assets.
+      # Release packaging stays in release.yml with its original signing policy.
       # Builder v27 otherwise infers a GitHub feed even with --publish never.
-      - name: Build nonpublishing Windows PR installer (NoPromote)
-        if: github.event_name == 'pull_request'
+      - name: Build nonpublishing Windows CI installer (NoPromote)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -57,13 +57,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Nonpublishing QA installer build failed' }
             if (Test-Path -LiteralPath 'dist/win-unpacked/resources/app-update.yml') { throw 'Unexpected update feed in QA package' }
             if (Test-Path -LiteralPath 'dist/latest.yml') { throw 'Unexpected update manifest in QA output' }
-            Write-Host 'OIG_PR_NONPUBLISHING_PACKAGE_NO_UPDATE_FEED_PASS'
+            Write-Host 'OIG_CI_NONPUBLISHING_PACKAGE_NO_UPDATE_FEED_PASS'
           } finally {
             Remove-Item -LiteralPath $qaConfig -Force -ErrorAction SilentlyContinue
           }
-      - name: Build Windows installer with normal configuration
-        if: github.event_name != 'pull_request'
-        run: npm run dist:win
       - name: Smoke-test silent NSIS install on disposable runner
         shell: pwsh
         timeout-minutes: 5
