@@ -42,7 +42,28 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
       - run: npm test
-      - run: npm run dist:win
+      # PR installers are disposable QA artifacts, not update-feed or release assets.
+      # Builder v27 otherwise infers a GitHub feed even with --publish never.
+      - name: Build nonpublishing Windows PR installer (NoPromote)
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qaConfig = Join-Path $env:RUNNER_TEMP 'oig-nonpublish-builder.json'
+          try {
+            node -e "const fs = require('node:fs'); const build = require('./package.json').build; if (build.win.verifyUpdateCodeSignature === false || build.win.publish !== undefined || build.nsis.publish !== undefined || build.publish !== undefined) throw new Error('Unexpected signing or publish policy'); fs.writeFileSync(process.argv[1], JSON.stringify({...build, publish: null}));" $qaConfig
+            if ($LASTEXITCODE -ne 0) { throw 'Could not generate nonpublishing QA configuration' }
+            npm run dist:win -- --config "$qaConfig"
+            if ($LASTEXITCODE -ne 0) { throw 'Nonpublishing QA installer build failed' }
+            if (Test-Path -LiteralPath 'dist/win-unpacked/resources/app-update.yml') { throw 'Unexpected update feed in QA package' }
+            if (Test-Path -LiteralPath 'dist/latest.yml') { throw 'Unexpected update manifest in QA output' }
+            Write-Host 'OIG_PR_NONPUBLISHING_PACKAGE_NO_UPDATE_FEED_PASS'
+          } finally {
+            Remove-Item -LiteralPath $qaConfig -Force -ErrorAction SilentlyContinue
+          }
+      - name: Build Windows installer with normal configuration
+        if: github.event_name != 'pull_request'
+        run: npm run dist:win
       - name: Smoke-test silent NSIS install on disposable runner
         shell: pwsh
         timeout-minutes: 5
