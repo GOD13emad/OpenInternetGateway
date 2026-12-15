@@ -42,7 +42,25 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
       - run: npm test
-      - run: npm run dist:win
+      # All build.yml installers are disposable CI artifacts, never release assets.
+      # Release packaging stays in release.yml with its original signing policy.
+      # Builder v27 otherwise infers a GitHub feed even with --publish never.
+      - name: Build nonpublishing Windows CI installer (NoPromote)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qaConfig = Join-Path $env:RUNNER_TEMP 'oig-nonpublish-builder.json'
+          try {
+            node -e "const fs = require('node:fs'); const build = require('./package.json').build; if (build.win.verifyUpdateCodeSignature === false || build.win.publish !== undefined || build.nsis.publish !== undefined || build.publish !== undefined) throw new Error('Unexpected signing or publish policy'); fs.writeFileSync(process.argv[1], JSON.stringify({...build, publish: null}));" $qaConfig
+            if ($LASTEXITCODE -ne 0) { throw 'Could not generate nonpublishing QA configuration' }
+            npm run dist:win -- --config "$qaConfig"
+            if ($LASTEXITCODE -ne 0) { throw 'Nonpublishing QA installer build failed' }
+            if (Test-Path -LiteralPath 'dist/win-unpacked/resources/app-update.yml') { throw 'Unexpected update feed in QA package' }
+            if (Test-Path -LiteralPath 'dist/latest.yml') { throw 'Unexpected update manifest in QA output' }
+            Write-Host 'OIG_CI_NONPUBLISHING_PACKAGE_NO_UPDATE_FEED_PASS'
+          } finally {
+            Remove-Item -LiteralPath $qaConfig -Force -ErrorAction SilentlyContinue
+          }
       - name: Smoke-test silent NSIS install on disposable runner
         shell: pwsh
         timeout-minutes: 5
@@ -69,10 +87,13 @@ jobs:
           }
           Write-Host "NSIS user-level silent install and installed payload PASS (disposable runner)"
           # Exercise the NSIS-INSTALLED executable, not win-unpacked or source.
-          # Capture-only redirects backend state and suppresses tray/autostart;
-          # it does not activate, disconnect or install any VPN.
-          $captureRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
+          # Capture-only isolates Chromium into disposable RUNNER_TEMP, while
+          # backend uses the OS-native LocalAppData for this disposable account.
+          # Never spoof LOCALAPPDATA to bypass the production path custody gate.
+          $chromiumRoot = Join-Path $env:RUNNER_TEMP "oig-installed-gui-$env:GITHUB_RUN_ID"
+          $captureRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) 'AppData\Local\OpenInternetGateway\Captures'
           $frame = Join-Path $captureRoot 'dashboard.png'
+          New-Item -ItemType Directory -Path $chromiumRoot -Force | Out-Null
           New-Item -ItemType Directory -Path $captureRoot -Force | Out-Null
           $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
           $startInfo.FileName = Join-Path $installDir 'Open Internet Gateway.exe'
@@ -81,8 +102,7 @@ jobs:
           $startInfo.Environment['OIG_CAPTURE_ONLY'] = '1'
           $startInfo.Environment['OIG_CAPTURE_ROOT'] = $captureRoot
           $startInfo.Environment['OIG_CAPTURE_PATH'] = $frame
-          $startInfo.Environment['APPDATA'] = Join-Path $captureRoot 'Roaming'
-          $startInfo.Environment['LOCALAPPDATA'] = Join-Path $captureRoot 'Local'
+          $startInfo.Environment['APPDATA'] = Join-Path $chromiumRoot 'Roaming'
           $appProcess = [System.Diagnostics.Process]::Start($startInfo)
           if ($null -eq $appProcess) { throw 'Installed dashboard process did not start' }
           try {
