@@ -596,6 +596,12 @@ test('GitHub workflows use current hosted-runner actions and Node LTS',()=>{
   assert.match(release,/actions\/setup-node@v7/);
   assert.match(release,/actions\/upload-artifact@v7/);
   assert.match(release,/actions\/download-artifact@v8/);
+  // Build-only installers must not infer an update feed, even on main pushes.
+  assert.match(build,/JSON\.stringify\(\{\.\.\.build, publish: null\}\)/);
+  assert.doesNotMatch(build,/^\s*-\s*run:\s*npm run dist:win\s*$/m);
+  assert.doesNotMatch(build,/^\s*contents:\s*write\s*$/m);
+  assert.match(release,/^\s*run:\s*npm run dist:win\s*$/m);
+  assert.doesNotMatch(release,/publish:\s*null|verifyUpdateCodeSignature\s*[:=]\s*false/);
   assert.match(build,/node-version:\s*['"]24['"]/);
   assert.match(release,/node-version:\s*['"]24['"]/);
 });
